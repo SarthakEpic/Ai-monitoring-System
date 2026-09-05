@@ -46,3 +46,6 @@ log.txt
 
 # Keep source SQLite amalgamation, ignore downloaded archives
 sqlite/*.zip
+
+# Preserved generated artifacts from a moved workspace
+build-legacy-*/

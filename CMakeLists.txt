@@ -4,6 +4,11 @@ project(PredictiveAutoHeal)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+if(MSVC)
+    # Serialize MSVC program database writes for all targets on clean builds.
+    add_compile_options(/FS)
+endif()
+
 # 🔥 FORCE sqlite3.c to compile as C
 set_source_files_properties(sqlite3.c PROPERTIES LANGUAGE C COMPILE_OPTIONS "/W0")
 

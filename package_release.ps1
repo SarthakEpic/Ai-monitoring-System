@@ -46,14 +46,19 @@ $runtimeFiles = @(
     "build\$Configuration\PredictiveAutoHeal.exe",
     "build\$Configuration\PredictiveAutoHealBrowserHost.exe",
     "build\$Configuration\Aegis99ActuatorService.exe",
-    "config.txt", "install_actuator_service.ps1", "install_startup.ps1", "install_browser_integration.ps1",
+    "config.txt", "install_actuator_service.ps1", "install_startup.ps1", "install_browser_integration.ps1", "tools\run_development_package.ps1",
     "predict_model.py", "inference_service.py", "model_features.py", "labeling.py", "set_training_label.py",
     "training_data_summary.py", "process_genome_summary.py", "user_intent_summary.py", "decision_audit_summary.py",
     "heal_plan_summary.py", "heal_verification_summary.py", "safety_policy_summary.py", "runtime_health_summary.py",
     "adaptive_baseline_summary.py", "autopilot_summary.py", "benchmark_lab.py", "training_label.txt", "requirements.txt",
     "README.md", "THREAT_MODEL.md", "PRODUCTION_READINESS.md", "FAILURE_CASES.md", "DATA_COLLECTION.md",
-    "docs\PHASE4_STATUS.md", "docs\PHASE3_STATUS.md", "docs\DATA_CONTRACT_V3.md"
+    "docs\LOCAL_RELEASE_STATUS.md", "docs\PHASE4_STATUS.md", "docs\PHASE3_STATUS.md", "docs\DATA_CONTRACT_V3.md"
 )
+
+if ($DevelopmentDryRun) {
+    # A local research model may be included only in a non-deployable development package.
+    $runtimeFiles += @( "build\$Configuration\ai_model.joblib", "build\$Configuration\ai_model_meta.json", "build\$Configuration\model_report.json", "build\$Configuration\model_report.txt" )
+}
 
 if (-not $DevelopmentDryRun) {
     foreach ($file in $runtimeFiles | Where-Object { $_ -match '\.exe$' }) {
@@ -84,6 +89,7 @@ $metadata = [ordered]@{
     status = if ($DevelopmentDryRun) { "development_unsigned_not_deployable" } else { "signed_release_candidate" }
     configuration = $Configuration
     certificate_thumbprint = if ($DevelopmentDryRun) { $null } else { $CertificateThumbprint }
+    development_research_model_included = $DevelopmentDryRun -and (Test-Path (Join-Path $target "ai_model.joblib"))
     artifact_hashes = $hashes
 }
 $metadata | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $target "release_manifest.json") -Encoding utf8

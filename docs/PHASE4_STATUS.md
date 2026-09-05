@@ -5,8 +5,8 @@
 - `python/stress_lab.py` creates a deterministic, versioned safety hard-case corpus.
 - `python/certification_runner.py` validates a locked manifest, measured label provenance, a frozen release manifest, and computes one-sided exact binomial bounds.
 - `tools/run_locked_certification.ps1` preserves `NOT_CERTIFIED` as a non-zero, non-overridable result.
-- python/workload_lab.py provides a bounded, opt-in CPU/memory/storage/process lab; unsupported graphics/network/power paths reject rather than simulate evidence.
-- 	ools/freeze_release_candidate.ps1 accepts only a fully signed, hash-verified package and freezes the release policy before certification.
+- `python/workload_lab.py` provides a bounded, opt-in CPU/memory/storage/process lab; unsupported graphics/network/power paths reject rather than simulate evidence.
+- `tools/freeze_release_candidate.ps1` accepts only a fully signed, hash-verified package and freezes the release policy before certification.
 - The exact-certification and Phase 4 corpus tests run in local and CI validation.
 
 ## External gates still blocking release

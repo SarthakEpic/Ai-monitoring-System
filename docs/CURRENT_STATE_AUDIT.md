@@ -1,4 +1,6 @@
-# Current-State Audit
+# Historical Current-State Audit
+
+> This July 2026 audit is retained as historical evidence. For the current authoritative local-release state, use [LOCAL_RELEASE_STATUS.md](LOCAL_RELEASE_STATUS.md).
 
 Audit date: 2026-07-13  
 Audited commit: `f86d2c9d3595dde9443778a0d6e252beb2d02c63` (`UI Upgrade`)

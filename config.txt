@@ -10,12 +10,15 @@ AI_ALERT_CLEAR_STREAK=2
 AI_PREDICT_INTERVAL_TICKS=10
 AI_MODEL_TIMEOUT_MS=8000
 AI_MODEL_CACHE_TTL_TICKS=30
-AI_INFERENCE_MODE=NATIVE_BUNDLE
+# Local development uses the bundled Python model. It is shown as research-only
+# and cannot authorize an action. NATIVE_BUNDLE is reserved for a future signed
+# native model package.
+AI_INFERENCE_MODE=SERVICE
 AI_SERVICE_POLL_MS=1000
 QOE_STABLE_INTERVAL_MS=5000
 QOE_ELEVATED_INTERVAL_MS=1000
 QOE_MAX_FOCUSED_BURST_MS=30000
-AI_SERVICE_FALLBACK_TO_PROCESS=0
+AI_SERVICE_FALLBACK_TO_PROCESS=1
 DECISION_WARNING_THRESHOLD=45
 DECISION_CRITICAL_THRESHOLD=65
 PIPELINE_BATCH_SIZE=8
@@ -94,6 +97,7 @@ OBSERVER_MAX_WORKING_SET_MB=100
 OBSERVER_MAX_PENDING_WRITES=64
 EVIDENCE_MIN_VALUE_PER_COST=0.20
 
-# Phase 3 production mode rejects legacy Python/joblib inference until a signed native bundle is installed.
+# Signed native bundle settings are retained for future production work. The
+# development launcher uses local research inference until such a bundle exists.
 NATIVE_MODEL_MANIFEST=native_model.manifest
-NATIVE_MODEL_REQUIRED=1
+NATIVE_MODEL_REQUIRED=0

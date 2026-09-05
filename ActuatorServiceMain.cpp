@@ -5,6 +5,7 @@
 #include <sddl.h>
 
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <string>
 
@@ -14,6 +15,11 @@ constexpr DWORD kMaximumMessageBytes = 2048;
 constexpr wchar_t kServiceName[] = L"Aegis99Actuator";
 std::atomic_bool g_running{true};
 SERVICE_STATUS_HANDLE g_serviceHandle = nullptr;
+
+long long NowEpochMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 bool ReadExact(HANDLE pipe, void* buffer, DWORD length) { DWORD received = 0; return ReadFile(pipe, buffer, length, &received, nullptr) != FALSE && received == length; }
 bool WriteExact(HANDLE pipe, const void* buffer, DWORD length) { DWORD written = 0; return WriteFile(pipe, buffer, length, &written, nullptr) != FALSE && written == length; }
@@ -40,7 +46,7 @@ std::filesystem::path LedgerPath() {
 std::string HandleRequest(const std::string& payload, ReplayProtection& replay, ProofLedger& ledger) {
     SecureProtocolMessage message; std::string reason;
     if (!SecureMessageValidation::Parse(payload, message, reason)) return "REJECT:" + reason;
-    if (!replay.Accept(message, static_cast<long long>(GetTickCount64()), reason)) return "REJECT:" + reason;
+    if (!replay.Accept(message, NowEpochMs(), reason)) return "REJECT:" + reason;
     if (message.command != ActuatorCommand::BeginCanary) return "REJECT:transaction_not_active";
     ProofCarryingAction proof;
     if (!ledger.Load(message.proofId, proof, reason)) return "REJECT:proof_reference_not_found";

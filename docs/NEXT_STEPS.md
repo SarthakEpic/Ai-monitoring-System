@@ -2,7 +2,7 @@
 
 ## Current status
 
-- Phases 1 through 3 are implemented and covered by local tests.
+- Phase 1 and Phase 2 foundations are locally implemented and tested. Phase 3 security primitives build and test, but its end-to-end manual-canary workflow remains deliberately unavailable.
 - Phase 4 tooling is implemented: locked certification scoring, hard-case generation, bounded workload testing, release-freezing tools, and documentation.
 - The application is **not certified for automatic actions or public release**. It is currently safe-monitoring / fail-closed software: automatic actions remain disabled when required evidence is missing.
 - A free development package can be built now. Public trusted Windows signing and independent real-device certification are later release tasks.

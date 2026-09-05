@@ -11,6 +11,6 @@
 
 ## Deliberate fail-closed boundary
 
-The installed service currently rejects every mutation with `trusted_proof_reference_not_connected`: no dashboard/client path can yet supply a service-owned, fully revalidated proof and measured canary transaction. This is intentional until the complete trusted proof ledger, dashboard approval handler, native inference runtime, and integration end-to-end flows exist.
+The service persists and revalidates proof records, then rejects every mutation with `trusted_proof_signature_required`. No signed native proof producer, service-owned target revalidation, durable rollback executor, or measured canary transaction is connected yet. This is intentional until those complete end-to-end flows exist.
 
 Phase 3 is therefore **IN PROGRESS**. ManualCanary and automatic action remain disabled, and the product remains **NOT_CERTIFIED**.
