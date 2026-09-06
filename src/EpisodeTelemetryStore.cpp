@@ -14,6 +14,14 @@
 #include "sqlite3.h"
 
 namespace {
+// Conservative, documented user-impact thresholds used for the primary v3
+// label. Input response at or above 250 ms is a noticeable stall; a
+// dropped-frame fraction at or above 10% is a visible stutter. Changing these
+// constants changes the label definition for every subsequently recorded
+// episode, so any change is a data-contract event, not a tuning knob.
+constexpr double kUserImpactInputLatencyMs = 250.0;
+constexpr double kUserImpactUiStallRatio = 0.10;
+
 bool BindText(sqlite3_stmt* statement, int index, const std::string& value) {
     return sqlite3_bind_text(statement, index, value.c_str(), -1, SQLITE_TRANSIENT) == SQLITE_OK;
 }
@@ -253,6 +261,13 @@ bool EpisodeTelemetryStore::CloseActiveEpisode(long long timestampMs, const std:
         error = sqlite3_errmsg(db_);
         return false;
     }
+    // The episode label is derived only from evidence measured inside the
+    // episode, and only while that evidence still exists in memory.
+    if (!WriteEpisodeLabel(timestampMs, error)) {
+        return false;
+    }
+    measuredOutcomeCount_ = 0;
+    episodeImpactObserved_ = false;
     activeEpisodeId_.clear();
     return true;
 }
@@ -266,6 +281,8 @@ bool EpisodeTelemetryStore::StartEpisode(
     activeEpisodeId_ = NewId("episode", timestampMs, ++sequence_);
     activeWorkload_ = input.workload;
     activeForegroundBehavior_ = ForegroundBehavior(input.snapshot);
+    measuredOutcomeCount_ = 0;
+    episodeImpactObserved_ = false;
 
     sqlite3_stmt* statement = nullptr;
     constexpr const char* kSql =
@@ -338,6 +355,73 @@ bool EpisodeTelemetryStore::WriteSummary(const EpisodeTelemetryInput& input, lon
     }
     return written;
 }
+bool EpisodeTelemetryStore::WriteQoeOutcome(const EpisodeTelemetryInput& input, long long timestampMs, std::string& error) {
+    // The primary v3 label evidence row. Unavailable signals stay NULL: the
+    // data contract forbids synthesizing measurements that were never taken.
+    const bool stallMeasured = input.qoe.frameMetricsAvailable &&
+        (input.qoe.frameRate > 0.0 || input.qoe.droppedFramesPerSecond > 0.0);
+    const double stallRatio = stallMeasured
+        ? input.qoe.droppedFramesPerSecond / std::max(1.0, input.qoe.frameRate + input.qoe.droppedFramesPerSecond)
+        : 0.0;
+    const bool latencyMeasured = input.qoe.inputAvailable && input.qoe.inputResponseMs >= 0.0;
+    const bool impact = (latencyMeasured && input.qoe.inputResponseMs >= kUserImpactInputLatencyMs) ||
+        (stallMeasured && stallRatio >= kUserImpactUiStallRatio);
+
+    sqlite3_stmt* statement = nullptr;
+    constexpr const char* kSql =
+        "INSERT INTO qoe_outcomes(outcome_id, episode_id, observed_at, app_launch_ms, foreground_switch_ms, input_latency_ms, ui_stall_ratio, user_impact_event, collector_health) "
+        "VALUES(?1, ?2, ?3, NULL, NULL, ?4, ?5, ?6, ?7);";
+    if (!Prepare(db_, kSql, statement, error)) {
+        return false;
+    }
+    const bool written =
+        BindText(statement, 1, NewId("qoe", timestampMs, ++sequence_)) &&
+        BindText(statement, 2, activeEpisodeId_) &&
+        sqlite3_bind_int64(statement, 3, timestampMs) == SQLITE_OK &&
+        (latencyMeasured ? sqlite3_bind_double(statement, 4, input.qoe.inputResponseMs)
+                         : sqlite3_bind_null(statement, 4)) == SQLITE_OK &&
+        (stallMeasured ? sqlite3_bind_double(statement, 5, stallRatio)
+                       : sqlite3_bind_null(statement, 5)) == SQLITE_OK &&
+        sqlite3_bind_int(statement, 6, impact ? 1 : 0) == SQLITE_OK &&
+        BindText(statement, 7, CollectorHealth(input)) &&
+        sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    if (!written) {
+        error = sqlite3_errmsg(db_);
+        return false;
+    }
+    ++measuredOutcomeCount_;
+    episodeImpactObserved_ = episodeImpactObserved_ || impact;
+    return true;
+}
+
+bool EpisodeTelemetryStore::WriteEpisodeLabel(long long timestampMs, std::string& error) {
+    // An episode without measured QoE evidence receives no provenance record:
+    // it can never masquerade as certification data.
+    if (activeEpisodeId_.empty() || measuredOutcomeCount_ == 0) {
+        return true;
+    }
+    sqlite3_stmt* statement = nullptr;
+    constexpr const char* kSql =
+        "INSERT INTO label_provenance(label_id, episode_id, label, provenance, created_at, annotator, certification_eligible) "
+        "VALUES(?1, ?2, ?3, 'MEASURED_QOE', ?4, 'system', 1);";
+    if (!Prepare(db_, kSql, statement, error)) {
+        return false;
+    }
+    const bool written =
+        BindText(statement, 1, NewId("label", timestampMs, ++sequence_)) &&
+        BindText(statement, 2, activeEpisodeId_) &&
+        BindText(statement, 3, episodeImpactObserved_ ? "USER_IMPACT_EVENT" : "NO_USER_IMPACT_EVENT") &&
+        sqlite3_bind_int64(statement, 4, timestampMs) == SQLITE_OK &&
+        sqlite3_step(statement) == SQLITE_DONE;
+    sqlite3_finalize(statement);
+    if (!written) {
+        error = sqlite3_errmsg(db_);
+        return false;
+    }
+    return true;
+}
+
 bool EpisodeTelemetryStore::WriteCollectorHealth(const EpisodeTelemetryInput& input, long long timestampMs, std::string& error) {
     sqlite3_stmt* statement = nullptr;
     constexpr const char* kSql =
@@ -391,6 +475,9 @@ bool EpisodeTelemetryStore::Record(const EpisodeTelemetryInput& input, std::stri
     }
     if (written && input.qoeCaptured) {
         written = WriteCollectorHealth(input, timestampMs, error);
+    }
+    if (written && input.qoeCaptured && input.collectorReady) {
+        written = WriteQoeOutcome(input, timestampMs, error);
     }
     if (written) {
         written = Execute("COMMIT;", error);

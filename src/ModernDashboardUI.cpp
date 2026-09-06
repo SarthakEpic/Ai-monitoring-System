@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iomanip>
 #include <sstream>
+#include <tuple>
 
 using namespace std;
 
@@ -116,12 +117,51 @@ void Text(
     SelectObject(hdc, old);
 }
 
+// Guarantees nothing drawn inside the scope escapes the panel, even when a
+// text rect is computed from panel-relative offsets on a short window.
+struct ClipGuard {
+    HDC hdc;
+    int saved;
+    ClipGuard(HDC device, const RECT& bounds) : hdc(device), saved(SaveDC(device)) {
+        IntersectClipRect(hdc, bounds.left, bounds.top, bounds.right, bounds.bottom);
+    }
+    ~ClipGuard() { RestoreDC(hdc, saved); }
+    ClipGuard(const ClipGuard&) = delete;
+    ClipGuard& operator=(const ClipGuard&) = delete;
+};
+
+RECT Inset(const RECT& bounds, int dx, int dy) {
+    return RECT{bounds.left + dx, bounds.top + dy, bounds.right - dx, bounds.bottom - dy};
+}
+
+bool RectVisible(const RECT& bounds) {
+    return bounds.bottom > bounds.top && bounds.right > bounds.left;
+}
+
+// Shared Overview geometry so hit-testing stays in sync with painting.
+int OverviewSummaryHeight(int height) {
+    return height < 640 ? 54 : 60;
+}
+
+int OverviewMetricHeight(int height) {
+    return height < 640 ? 100 : 112;
+}
+
+int OverviewBodyTop(const RECT& area, int gap) {
+    const int height = static_cast<int>(area.bottom - area.top);
+    return area.top + OverviewSummaryHeight(height) + gap + OverviewMetricHeight(height) + gap;
+}
+
+int OpportunityFooterHeight() {
+    return 58;
+}
+
 void Label(HDC hdc, int x, int y, int width, const string& value, const DashboardUiFonts& fonts, COLORREF color = kMuted) {
     Text(hdc, RECT{x, y, x + width, y + 20}, value, color, fonts.body);
 }
 
 void Value(HDC hdc, int x, int y, int width, const string& value, const DashboardUiFonts& fonts, COLORREF color = kText) {
-    Text(hdc, RECT{x, y, x + width, y + 42}, value, color, fonts.value);
+    Text(hdc, RECT{x, y, x + width, y + 46}, value, color, fonts.value);
 }
 
 COLORREF RiskAccent(const string& level) {
@@ -294,11 +334,15 @@ void DrawSparkline(HDC hdc, const RECT& bounds, const deque<double>& history, CO
 void DrawMetric(HDC hdc, const RECT& bounds, const string& label, const string& value, const string& note,
                 const deque<double>& history, COLORREF accent, const DashboardUiFonts& fonts, double maximum = 100.0) {
     Panel(hdc, bounds, kSurface, kBorder, 7);
+    ClipGuard clip(hdc, bounds);
     Fill(hdc, RECT{bounds.left, bounds.top, bounds.left + 3, bounds.bottom}, accent);
-    Text(hdc, RECT{bounds.left + 14, bounds.top + 8, bounds.right - 8, bounds.top + 31}, label, kMuted, fonts.body);
-    Text(hdc, RECT{bounds.left + 14, bounds.top + 28, bounds.right - 8, bounds.top + 70}, value, kText, fonts.value);
-    Text(hdc, RECT{bounds.left + 14, bounds.bottom - 28, bounds.right - 8, bounds.bottom - 7}, note, kFaint, fonts.body);
-    DrawSparkline(hdc, RECT{bounds.left + 14, bounds.bottom - 50, bounds.right - 12, bounds.bottom - 31}, history, accent, maximum);
+    Text(hdc, RECT{bounds.left + 14, bounds.top + 8, bounds.right - 8, bounds.top + 26}, label, kMuted, fonts.body);
+    Text(hdc, RECT{bounds.left + 14, bounds.top + 22, bounds.right - 8, bounds.top + 60}, value, kText, fonts.value);
+    const RECT sparkBand{bounds.left + 14, bounds.top + 62, bounds.right - 12, bounds.bottom - 28};
+    if (RectVisible(sparkBand)) {
+        DrawSparkline(hdc, sparkBand, history, accent, maximum);
+    }
+    Text(hdc, RECT{bounds.left + 14, bounds.bottom - 24, bounds.right - 8, bounds.bottom - 6}, note, kFaint, fonts.body);
 }
 
 void DrawTitle(HDC hdc, const RECT& panel, const string& title, const string& subtitle, const DashboardUiFonts& fonts) {
@@ -394,35 +438,56 @@ void InfoRow(HDC hdc, const RECT& panel, int y, const string& label, const strin
 void DrawOpportunity(HDC hdc, const RECT& bounds, const DashboardUiState& state, const DashboardUiFonts& fonts) {
     const bool blocked = !state.onlinePolicy.eligible || state.actionGlobalDisable || !state.actionExecutionEnabled;
     Panel(hdc, bounds, kSurface, blocked ? kAmber : kTeal, 7);
+    ClipGuard clip(hdc, bounds);
     DrawTitle(hdc, bounds, "Optimization opportunity", "Shadow recommendation - not executed", fonts);
     RECT status{bounds.right - 144, bounds.top + 9, bounds.right - 12, bounds.top + 34};
     Panel(hdc, status, blocked ? kAmberSoft : kGreenSoft, blocked ? kAmber : kTeal, 5);
     Text(hdc, status, blocked ? "LOCKED" : "ELIGIBLE", blocked ? kAmber : kTeal, fonts.body,
          DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 
-    Text(hdc, RECT{bounds.left + 14, bounds.top + 62, bounds.right - 14, bounds.top + 84},
+    const int footerTop = bounds.bottom - OpportunityFooterHeight();
+    const int contentBottom = footerTop - 8;
+
+    int y = bounds.top + 56;
+    Text(hdc, RECT{bounds.left + 14, y, bounds.right - 14, y + 18},
          "RECOMMENDED REVERSIBLE ACTION", kFaint, fonts.body);
-    Text(hdc, RECT{bounds.left + 14, bounds.top + 83, bounds.right - 14, bounds.top + 116},
+    y += 20;
+    Text(hdc, RECT{bounds.left + 14, y, bounds.right - 14, y + 30},
          Upper(DisplayToken(state.recommendedAction)), kText, fonts.section);
-    InfoRow(hdc, bounds, bounds.top + 124, "Target", state.actionTarget, fonts);
-    InfoRow(hdc, bounds, bounds.top + 151, "Expected gain", Memory(state.expectedGainMB) + " estimated", fonts, kCyan);
-    InfoRow(hdc, bounds, bounds.top + 178, "Confidence", Percent(state.actionConfidence), fonts);
-    InfoRow(hdc, bounds, bounds.top + 205, "Safety gate", DisplayToken(state.safetyGate), fonts, blocked ? kAmber : kTeal);
-    InfoRow(hdc, bounds, bounds.top + 232, "Policy", DisplayToken(state.shadowPolicy.mode), fonts, kCyan);
+    y += 32;
 
-    Rule(hdc, bounds.left + 14, bounds.top + 264, bounds.right - 14, bounds.top + 264);
-    Text(hdc, RECT{bounds.left + 14, bounds.top + 277, bounds.right - 14, bounds.top + 301}, "WHY THIS ACTION", kFaint, fonts.body);
-    Text(hdc, RECT{bounds.left + 14, bounds.top + 300, bounds.right - 14, bounds.top + 350},
-         state.rootCauseDetail, kText, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-    Text(hdc, RECT{bounds.left + 14, bounds.top + 356, bounds.right - 14, bounds.top + 407},
-         "Blocked: " + state.blockedReason, blocked ? kAmber : kMuted, fonts.body,
-         DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    const tuple<const char*, string, COLORREF> rows[] = {
+        {"Target", state.actionTarget, kText},
+        {"Expected gain", Memory(state.expectedGainMB) + " estimated", kCyan},
+        {"Confidence", Percent(state.actionConfidence), kText},
+        {"Safety gate", DisplayToken(state.safetyGate), blocked ? kAmber : kTeal},
+    };
+    const int whyReserve = 18 + 36;
+    const int rowsSpace = contentBottom - y - whyReserve;
+    const int rowCount = max(1, min(static_cast<int>(sizeof(rows) / sizeof(rows[0])), rowsSpace / 24));
+    for (int index = 0; index < rowCount; ++index) {
+        InfoRow(hdc, bounds, y, get<0>(rows[index]), get<1>(rows[index]), fonts, get<2>(rows[index]));
+        y += 24;
+    }
 
-    const int footerTop = max(static_cast<int>(bounds.top) + 420, static_cast<int>(bounds.bottom) - 70);
-    Rule(hdc, bounds.left + 14, footerTop - 8, bounds.right - 14, footerTop - 8);
+    if (contentBottom - y >= 20) {
+        Rule(hdc, bounds.left + 14, y + 2, bounds.right - 14, y + 2);
+        y += 10;
+        Text(hdc, RECT{bounds.left + 14, y, bounds.right - 14, y + 18}, "WHY THIS ACTION", kFaint, fonts.body);
+        y += 18;
+        const int textTop = y;
+        const int mid = textTop + max(20, (contentBottom - textTop) / 2);
+        Text(hdc, RECT{bounds.left + 14, textTop, bounds.right - 14, mid - 2},
+             state.rootCauseDetail, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        Text(hdc, RECT{bounds.left + 14, mid, bounds.right - 14, max(mid + 18, contentBottom)},
+             "Blocked: " + state.blockedReason, blocked ? kAmber : kMuted, fonts.body,
+             DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
+    Rule(hdc, bounds.left + 14, footerTop - 6, bounds.right - 14, footerTop - 6);
     Text(hdc, RECT{bounds.left + 14, footerTop, bounds.right - 14, footerTop + 24},
          "Execution is disabled by default", kAmber, fonts.section);
-    Text(hdc, RECT{bounds.left + 14, footerTop + 25, bounds.right - 14, footerTop + 49},
+    Text(hdc, RECT{bounds.left + 14, footerTop + 24, bounds.right - 14, footerTop + 44},
          "No process has been changed", kMuted, fonts.body);
 }
 
@@ -457,8 +522,8 @@ void DrawOverview(HDC hdc, const Layout& layout, const DashboardUiState& state, 
     const RECT area = layout.content;
     const int width = static_cast<int>(area.right - area.left);
     const int height = static_cast<int>(area.bottom - area.top);
-    const int summaryHeight = height < 640 ? 54 : 60;
-    const int metricHeight = height < 640 ? 92 : 108;
+    const int summaryHeight = OverviewSummaryHeight(height);
+    const int metricHeight = OverviewMetricHeight(height);
     RECT summary{area.left, area.top, area.right, area.top + summaryHeight};
     Panel(hdc, summary, RiskFill(state.riskLevel), RiskAccent(state.riskLevel), 7);
     Text(hdc, RECT{summary.left + 14, summary.top + 6, summary.left + 190, summary.bottom - 4},
@@ -487,12 +552,10 @@ void DrawOverview(HDC hdc, const Layout& layout, const DashboardUiState& state, 
                latencyAvailable ? "Input response proxy" : "Download rate", state.latencyHistory,
                latencyAvailable ? kBlue : kCyan, fonts, latencyAvailable ? 500.0 : 1024.0);
 
-    const int bodyTop = metricTop + metricHeight + layout.gap;
+    const int bodyTop = OverviewBodyTop(area, layout.gap);
     const int rightWidth = max(300, min(365, width / 3));
     const int leftRight = area.right - rightWidth - layout.gap;
-    const int bodyHeight = area.bottom - bodyTop;
-    const int chartHeight = max(190, bodyHeight * 52 / 100);
-    RECT chart{area.left, bodyTop, leftRight, bodyTop + chartHeight};
+    RECT chart{area.left, bodyTop, leftRight, bodyTop + max(190, static_cast<int>(area.bottom - bodyTop) * 52 / 100)};
     RECT table{area.left, chart.bottom + layout.gap, leftRight, area.bottom};
     RECT opportunity{leftRight + layout.gap, bodyTop, area.right, area.bottom};
     DrawChart(hdc, chart, state, fonts);
@@ -528,24 +591,35 @@ void DrawProcesses(HDC hdc, const Layout& layout, const DashboardUiState& state,
     RECT inspector{table.right + gap, bodyTop, area.right, area.bottom};
     DrawProcessTable(hdc, table, state, fonts, 14);
     Panel(hdc, inspector, kSurface, kBorder, 7);
+    ClipGuard clip(hdc, inspector);
     DrawTitle(hdc, inspector, "Process intelligence", "Selected pressure candidate", fonts);
-    Text(hdc, RECT{inspector.left + 14, inspector.top + 60, inspector.right - 14, inspector.top + 94},
+    Text(hdc, RECT{inspector.left + 14, inspector.top + 58, inspector.right - 14, inspector.top + 90},
          state.system.topProcess.name, kText, fonts.section);
-    InfoRow(hdc, inspector, inspector.top + 105, "PID", to_string(state.system.topProcess.pid), fonts);
-    InfoRow(hdc, inspector, inspector.top + 132, "Category", DisplayToken(state.system.topProcess.category), fonts);
-    InfoRow(hdc, inspector, inspector.top + 159, "CPU", Number(state.system.topProcess.cpuPercent, 1) + "%", fonts);
-    InfoRow(hdc, inspector, inspector.top + 186, "Working set", Memory(state.system.topProcess.memoryMB), fonts);
-    InfoRow(hdc, inspector, inspector.top + 213, "Private RAM", Memory(state.system.topProcess.privateMemoryMB), fonts);
-    InfoRow(hdc, inspector, inspector.top + 240, "Waste score", Number(state.system.topProcess.wasteScore, 0), fonts);
-    InfoRow(hdc, inspector, inspector.top + 267, "Safety", DisplayToken(state.system.topProcess.safety), fonts, kAmber);
-    InfoRow(hdc, inspector, inspector.top + 294, "Expected gain", Memory(state.system.topProcess.expectedGainMB) + " estimated", fonts, kCyan);
-    Rule(hdc, inspector.left + 14, inspector.top + 329, inspector.right - 14, inspector.top + 329);
-    Text(hdc, RECT{inspector.left + 14, inspector.top + 342, inspector.right - 14, inspector.top + 366}, "REASONING", kFaint, fonts.body);
-    Text(hdc, RECT{inspector.left + 14, inspector.top + 366, inspector.right - 14, inspector.top + 434},
-         state.system.topProcess.reason, kText, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-    Text(hdc, RECT{inspector.left + 14, inspector.bottom - 58, inspector.right - 14, inspector.bottom - 34},
+    const tuple<const char*, string, COLORREF> rows[] = {
+        {"PID", to_string(state.system.topProcess.pid), kText},
+        {"Category", DisplayToken(state.system.topProcess.category), kText},
+        {"CPU", Number(state.system.topProcess.cpuPercent, 1) + "%", kText},
+        {"Working set", Memory(state.system.topProcess.memoryMB), kText},
+        {"Private RAM", Memory(state.system.topProcess.privateMemoryMB), kText},
+        {"Waste score", Number(state.system.topProcess.wasteScore, 0), kText},
+        {"Safety", DisplayToken(state.system.topProcess.safety), kAmber},
+        {"Expected gain", Memory(state.system.topProcess.expectedGainMB) + " estimated", kCyan},
+    };
+    int y = inspector.top + 100;
+    for (const auto& row : rows) {
+        InfoRow(hdc, inspector, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+        y += 24;
+    }
+    const int footerTop = inspector.bottom - 62;
+    if (footerTop - 10 > y) {
+        Rule(hdc, inspector.left + 14, y + 6, inspector.right - 14, y + 6);
+        Text(hdc, RECT{inspector.left + 14, y + 14, inspector.right - 14, y + 32}, "REASONING", kFaint, fonts.body);
+        Text(hdc, RECT{inspector.left + 14, y + 34, inspector.right - 14, footerTop - 12},
+             state.system.topProcess.reason, kText, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+    Text(hdc, RECT{inspector.left + 14, footerTop + 4, inspector.right - 14, footerTop + 28},
          "No process changes executed", kAmber, fonts.section);
-    Text(hdc, RECT{inspector.left + 14, inspector.bottom - 34, inspector.right - 14, inspector.bottom - 10},
+    Text(hdc, RECT{inspector.left + 14, footerTop + 30, inspector.right - 14, inspector.bottom - 8},
          "Recommendations remain reversible and locked", kMuted, fonts.body);
 }
 
@@ -554,71 +628,119 @@ void DrawIntelligence(HDC hdc, const Layout& layout, const DashboardUiState& sta
     const int gap = layout.gap;
     const int width = static_cast<int>(area.right - area.left);
     const int col = (width - gap * 2) / 3;
-    const int topHeight = max(235, static_cast<int>(area.bottom - area.top) * 46 / 100);
+    const int topHeight = max(255, static_cast<int>(area.bottom - area.top) / 2);
     RECT risk{area.left, area.top, area.left + col, area.top + topHeight};
     RECT decision{risk.right + gap, area.top, risk.right + gap + col, area.top + topHeight};
     RECT qoe{decision.right + gap, area.top, area.right, area.top + topHeight};
+
     Panel(hdc, risk, kSurface, RiskAccent(state.riskLevel), 7);
-    DrawTitle(hdc, risk, "AI risk model", "State prediction and reliability", fonts);
-    Label(hdc, risk.left + 14, risk.top + 66, 130, "RISK", fonts);
-    Value(hdc, risk.left + 14, risk.top + 88, 150, Percent(state.aiProbability), fonts, RiskAccent(state.riskLevel));
-    InfoRow(hdc, risk, risk.top + 142, "Confidence", Percent(state.aiConfidence), fonts);
-    InfoRow(hdc, risk, risk.top + 169, "Source", state.aiSource, fonts, state.aiSource == "MODEL" ? kTeal : kAmber);
-    InfoRow(hdc, risk, risk.top + 196, "Class", state.aiClass, fonts);
-    InfoRow(hdc, risk, risk.top + 223, "Features", to_string(state.modelFeatureCount), fonts);
-    Text(hdc, RECT{risk.left + 14, risk.top + 257, risk.right - 14, risk.bottom - 12},
-         state.aiReason, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, risk);
+        DrawTitle(hdc, risk, "AI risk model", "State prediction and reliability", fonts);
+        Label(hdc, risk.left + 14, risk.top + 54, 130, "RISK", fonts);
+        Value(hdc, risk.left + 14, risk.top + 72, 150, Percent(state.aiProbability), fonts, RiskAccent(state.riskLevel));
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Confidence", Percent(state.aiConfidence), kText},
+            {"Source", state.aiSource, state.aiSource == "MODEL" ? kTeal : kAmber},
+            {"Class", state.aiClass, kText},
+            {"Features", to_string(state.modelFeatureCount), kText},
+        };
+        int y = risk.top + 122;
+        for (const auto& row : rows) {
+            InfoRow(hdc, risk, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{risk.left + 14, y + 4, risk.right - 14, risk.bottom - 10},
+             state.aiReason, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     Panel(hdc, decision, kSurface, kBorder, 7);
-    DrawTitle(hdc, decision, "Decision engine", "Deterministic risk and root cause", fonts);
-    InfoRow(hdc, decision, decision.top + 68, "Risk", Percent(state.riskScore), fonts, RiskAccent(state.riskLevel));
-    InfoRow(hdc, decision, decision.top + 95, "Anomaly", Percent(state.anomalyScore), fonts);
-    InfoRow(hdc, decision, decision.top + 122, "Pressure", Percent(state.pressureScore), fonts);
-    InfoRow(hdc, decision, decision.top + 149, "Root cause", DisplayToken(state.rootCause), fonts, kAmber);
-    InfoRow(hdc, decision, decision.top + 176, "Action", DisplayToken(state.recommendedAction), fonts, kCyan);
-    Text(hdc, RECT{decision.left + 14, decision.top + 214, decision.right - 14, decision.bottom - 12},
-         state.rootCauseDetail, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, decision);
+        DrawTitle(hdc, decision, "Decision engine", "Deterministic risk and root cause", fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Risk", Percent(state.riskScore), RiskAccent(state.riskLevel)},
+            {"Anomaly", Percent(state.anomalyScore), kText},
+            {"Pressure", Percent(state.pressureScore), kText},
+            {"Root cause", DisplayToken(state.rootCause), kAmber},
+            {"Action", DisplayToken(state.recommendedAction), kCyan},
+        };
+        int y = decision.top + 62;
+        for (const auto& row : rows) {
+            InfoRow(hdc, decision, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{decision.left + 14, y + 6, decision.right - 14, decision.bottom - 10},
+             state.rootCauseDetail, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     Panel(hdc, qoe, kSurface, kBorder, 7);
-    DrawTitle(hdc, qoe, "Foreground QoE", "User-facing performance signals", fonts);
-    InfoRow(hdc, qoe, qoe.top + 68, "Workload", DisplayToken(ToString(state.qoe.workload)), fonts, kCyan);
-    InfoRow(hdc, qoe, qoe.top + 95, "Input response", state.qoe.inputAvailable ? Number(state.qoe.inputResponseMs, 0) + " ms" : "Unavailable", fonts);
-    InfoRow(hdc, qoe, qoe.top + 122, "Page reads", state.qoe.pageReadAvailable ? Number(state.qoe.systemPageReadsPerSecond, 1) + "/s" : "Unavailable", fonts);
-    InfoRow(hdc, qoe, qoe.top + 149, "Disk queue", state.qoe.diskQueueAvailable ? Number(state.qoe.diskQueueLength, 2) : "Unavailable", fonts);
-    InfoRow(hdc, qoe, qoe.top + 176, "Overhead", Number(state.qoe.collectionOverheadMs, 2) + " ms", fonts,
-            state.qoe.withinOverheadBudget ? kTeal : kAmber);
-    InfoRow(hdc, qoe, qoe.top + 203, "Critical graph", to_string(state.criticality.nodes.size()) + " nodes", fonts);
-    Text(hdc, RECT{qoe.left + 14, qoe.top + 240, qoe.right - 14, qoe.bottom - 12},
-         state.qoe.availability, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, qoe);
+        DrawTitle(hdc, qoe, "Foreground QoE", "User-facing performance signals", fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Workload", DisplayToken(ToString(state.qoe.workload)), kCyan},
+            {"Input response", state.qoe.inputAvailable ? Number(state.qoe.inputResponseMs, 0) + " ms" : "Unavailable", kText},
+            {"Page reads", state.qoe.pageReadAvailable ? Number(state.qoe.systemPageReadsPerSecond, 1) + "/s" : "Unavailable", kText},
+            {"Disk queue", state.qoe.diskQueueAvailable ? Number(state.qoe.diskQueueLength, 2) : "Unavailable", kText},
+            {"Overhead", Number(state.qoe.collectionOverheadMs, 2) + " ms", state.qoe.withinOverheadBudget ? kTeal : kAmber},
+            {"Critical graph", to_string(state.criticality.nodes.size()) + " nodes", kText},
+        };
+        int y = qoe.top + 62;
+        for (const auto& row : rows) {
+            InfoRow(hdc, qoe, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{qoe.left + 14, y + 6, qoe.right - 14, qoe.bottom - 10},
+             state.qoe.availability, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     const int lowerTop = risk.bottom + gap;
     const int lowerWidth = (width - gap) / 2;
     RECT shadow{area.left, lowerTop, area.left + lowerWidth, area.bottom};
     RECT baseline{shadow.right + gap, lowerTop, area.right, area.bottom};
+
     Panel(hdc, shadow, kSurface, kCyan, 7);
-    DrawTitle(hdc, shadow, "Action-impact learning", "Contextual policy operates in shadow mode", fonts);
-    InfoRow(hdc, shadow, shadow.top + 66, "Policy", state.shadowPolicy.policyVersion, fonts);
-    InfoRow(hdc, shadow, shadow.top + 93, "Mode", state.shadowPolicy.mode, fonts, kCyan);
-    InfoRow(hdc, shadow, shadow.top + 120, "Would act", state.shadowPolicy.wouldAct ? "YES" : "NO", fonts,
-            state.shadowPolicy.wouldAct ? kAmber : kTeal);
-    InfoRow(hdc, shadow, shadow.top + 147, "Expected reward", Number(state.shadowPolicy.expectedReward, 3), fonts);
-    InfoRow(hdc, shadow, shadow.top + 174, "Uncertainty", Number(state.shadowPolicy.uncertainty, 3), fonts);
-    InfoRow(hdc, shadow, shadow.top + 201, "Lower bound", Number(state.shadowPolicy.lowerConfidenceBound, 3), fonts);
-    Text(hdc, RECT{shadow.left + 14, shadow.top + 234, shadow.right - 14, shadow.bottom - 10},
-         state.shadowPolicy.reason, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, shadow);
+        DrawTitle(hdc, shadow, "Action-impact learning", "Contextual policy operates in shadow mode", fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Policy", state.shadowPolicy.policyVersion, kText},
+            {"Mode", state.shadowPolicy.mode, kCyan},
+            {"Would act", state.shadowPolicy.wouldAct ? "YES" : "NO", state.shadowPolicy.wouldAct ? kAmber : kTeal},
+            {"Expected reward", Number(state.shadowPolicy.expectedReward, 3), kText},
+            {"Uncertainty", Number(state.shadowPolicy.uncertainty, 3), kText},
+            {"Lower bound", Number(state.shadowPolicy.lowerConfidenceBound, 3), kText},
+        };
+        int y = shadow.top + 60;
+        for (const auto& row : rows) {
+            InfoRow(hdc, shadow, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{shadow.left + 14, y + 6, shadow.right - 14, shadow.bottom - 10},
+             state.shadowPolicy.reason, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     Panel(hdc, baseline, kSurface, state.baseline.ready ? kTeal : kAmber, 7);
-    DrawTitle(hdc, baseline, "Per-device baseline", "Learns what is normal for this hardware", fonts);
-    InfoRow(hdc, baseline, baseline.top + 66, "Status", DisplayToken(state.baseline.status), fonts,
-            state.baseline.ready ? kTeal : kAmber);
-    InfoRow(hdc, baseline, baseline.top + 93, "Samples", to_string(state.baseline.sampleCount), fonts);
-    InfoRow(hdc, baseline, baseline.top + 120, "Confidence", Percent(state.baseline.confidence), fonts);
-    InfoRow(hdc, baseline, baseline.top + 147, "Dominant drift", DisplayToken(state.baseline.dominantMetric), fonts);
-    InfoRow(hdc, baseline, baseline.top + 174, "Anomaly", Percent(state.baseline.anomalyScore), fonts);
-    InfoRow(hdc, baseline, baseline.top + 201, "CPU baseline", Percent(state.baseline.cpuMean), fonts);
-    InfoRow(hdc, baseline, baseline.top + 228, "Memory baseline", Percent(state.baseline.memoryMean), fonts);
-    Text(hdc, RECT{baseline.left + 14, baseline.top + 260, baseline.right - 14, baseline.bottom - 10},
-         state.baseline.summary, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, baseline);
+        DrawTitle(hdc, baseline, "Per-device baseline", "Learns what is normal for this hardware", fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Status", DisplayToken(state.baseline.status), state.baseline.ready ? kTeal : kAmber},
+            {"Samples", to_string(state.baseline.sampleCount), kText},
+            {"Confidence", Percent(state.baseline.confidence), kText},
+            {"Dominant drift", DisplayToken(state.baseline.dominantMetric), kText},
+            {"Anomaly", Percent(state.baseline.anomalyScore), kText},
+            {"CPU / memory baseline", Percent(state.baseline.cpuMean) + "  /  " + Percent(state.baseline.memoryMean), kText},
+        };
+        int y = baseline.top + 60;
+        for (const auto& row : rows) {
+            InfoRow(hdc, baseline, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{baseline.left + 14, y + 6, baseline.right - 14, baseline.bottom - 10},
+             state.baseline.summary, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 }
 
 void DrawGate(HDC hdc, const RECT& panel, int y, const string& label, bool passed, const DashboardUiFonts& fonts) {
@@ -633,115 +755,171 @@ void DrawSafety(HDC hdc, const Layout& layout, const DashboardUiState& state, co
     const int gap = layout.gap;
     const int width = static_cast<int>(area.right - area.left);
     const int leftWidth = width * 44 / 100;
-    RECT lock{area.left, area.top, area.left + leftWidth, area.top + 158};
+    const int lockHeight = 170;
+    RECT lock{area.left, area.top, area.left + leftWidth, area.top + lockHeight};
     Panel(hdc, lock, kAmberSoft, kAmber, 7);
-    DrawTitle(hdc, lock, "Safety lock is ON", "Real resource actions remain disabled", fonts);
-    Text(hdc, RECT{lock.left + 14, lock.top + 62, lock.right - 14, lock.top + 98},
-         "NO PROCESS HAS BEEN CHANGED", kAmber, fonts.section);
-    Text(hdc, RECT{lock.left + 14, lock.top + 101, lock.right - 14, lock.bottom - 12},
-         "Configuration, offline promotion evidence, deterministic safety gates, allowlisting, and approval must all pass before execution.",
-         kText, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, lock);
+        DrawTitle(hdc, lock, "Safety lock is ON", "Real resource actions remain disabled", fonts);
+        Text(hdc, RECT{lock.left + 14, lock.top + 62, lock.right - 14, lock.top + 96},
+             "NO PROCESS HAS BEEN CHANGED", kAmber, fonts.section);
+        Text(hdc, RECT{lock.left + 14, lock.top + 100, lock.right - 14, lock.bottom - 10},
+             "Configuration, promotion evidence, deterministic gates, allowlisting, and approval must pass before execution.",
+             kText, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
-    RECT gate{lock.right + gap, area.top, area.right, area.top + 158};
+    RECT gate{lock.right + gap, area.top, area.right, area.top + lockHeight};
     Panel(hdc, gate, kSurface, kBorder, 7);
-    DrawTitle(hdc, gate, "Execution gates", "Independent locks cannot be bypassed by AI", fonts);
-    DrawGate(hdc, gate, gate.top + 61, "Execution switch enabled", state.actionExecutionEnabled, fonts);
-    DrawGate(hdc, gate, gate.top + 86, "Global safety lock released", !state.actionGlobalDisable, fonts);
-    DrawGate(hdc, gate, gate.top + 111, "Online policy promoted", state.onlinePolicyPromoted, fonts);
-    DrawGate(hdc, gate, gate.top + 136, "Current decision eligible", state.onlinePolicy.eligible, fonts);
+    {
+        ClipGuard clip(hdc, gate);
+        DrawTitle(hdc, gate, "Execution gates", "Independent locks cannot be bypassed by AI", fonts);
+        DrawGate(hdc, gate, gate.top + 58, "Execution switch enabled", state.actionExecutionEnabled, fonts);
+        DrawGate(hdc, gate, gate.top + 82, "Global safety lock released", !state.actionGlobalDisable, fonts);
+        DrawGate(hdc, gate, gate.top + 106, "Online policy promoted", state.onlinePolicyPromoted, fonts);
+        DrawGate(hdc, gate, gate.top + 130, "Current decision eligible", state.onlinePolicy.eligible, fonts);
+    }
 
     const int bodyTop = lock.bottom + gap;
     const int bodyWidth = (width - gap * 2) / 3;
     RECT policy{area.left, bodyTop, area.left + bodyWidth, area.bottom};
     RECT plan{policy.right + gap, bodyTop, policy.right + gap + bodyWidth, area.bottom};
     RECT verify{plan.right + gap, bodyTop, area.right, area.bottom};
+
     Panel(hdc, policy, kSurface, state.safetyPolicy.executionEligible ? kTeal : kAmber, 7);
-    DrawTitle(hdc, policy, "Deterministic safety policy", state.safetyPolicy.reasonCode, fonts);
-    InfoRow(hdc, policy, policy.top + 65, "Level", DisplayToken(state.safetyPolicy.levelName), fonts, kAmber);
-    InfoRow(hdc, policy, policy.top + 92, "Score", Percent(state.safetyPolicy.policyScore), fonts);
-    InfoRow(hdc, policy, policy.top + 119, "Required", Percent(state.safetyPolicy.minimumRequiredScore), fonts);
-    InfoRow(hdc, policy, policy.top + 146, "Target", state.safetyPolicy.targetName, fonts);
-    InfoRow(hdc, policy, policy.top + 173, "Protected", state.safetyPolicy.targetProtected ? "YES" : "NO", fonts,
-            state.safetyPolicy.targetProtected ? kAmber : kTeal);
-    InfoRow(hdc, policy, policy.top + 200, "Approval", state.safetyPolicy.requiresApproval ? "REQUIRED" : "NOT REQUIRED", fonts);
-    Text(hdc, RECT{policy.left + 14, policy.top + 235, policy.right - 14, policy.bottom - 12},
-         state.safetyPolicy.reason, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, policy);
+        DrawTitle(hdc, policy, "Deterministic safety policy", state.safetyPolicy.reasonCode, fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Level", DisplayToken(state.safetyPolicy.levelName), kAmber},
+            {"Score", Percent(state.safetyPolicy.policyScore), kText},
+            {"Required", Percent(state.safetyPolicy.minimumRequiredScore), kText},
+            {"Target", state.safetyPolicy.targetName, kText},
+            {"Protected", state.safetyPolicy.targetProtected ? "YES" : "NO", state.safetyPolicy.targetProtected ? kAmber : kTeal},
+            {"Approval", state.safetyPolicy.requiresApproval ? "REQUIRED" : "NOT REQUIRED", kText},
+        };
+        int y = policy.top + 62;
+        for (const auto& row : rows) {
+            InfoRow(hdc, policy, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{policy.left + 14, y + 8, policy.right - 14, policy.bottom - 10},
+             state.safetyPolicy.reason, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     Panel(hdc, plan, kSurface, kBorder, 7);
-    DrawTitle(hdc, plan, "Dry-run action plan", state.healPlan.executionMode, fonts);
-    InfoRow(hdc, plan, plan.top + 65, "Status", DisplayToken(state.healPlan.status), fonts);
-    InfoRow(hdc, plan, plan.top + 92, "Action", DisplayToken(state.healPlan.actionName), fonts, kCyan);
-    InfoRow(hdc, plan, plan.top + 119, "Target", state.healPlan.targetName, fonts);
-    InfoRow(hdc, plan, plan.top + 146, "Readiness", Percent(state.healPlan.readinessScore), fonts);
-    InfoRow(hdc, plan, plan.top + 173, "Expected gain", Memory(state.healPlan.expectedGainMB) + " estimated", fonts);
-    Text(hdc, RECT{plan.left + 14, plan.top + 211, plan.right - 14, plan.top + 258},
-         "Pre-check: " + state.healPlan.preCheck, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-    Text(hdc, RECT{plan.left + 14, plan.top + 266, plan.right - 14, plan.top + 320},
-         "Rollback: " + state.healPlan.rollbackPlan, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-    Text(hdc, RECT{plan.left + 14, plan.bottom - 48, plan.right - 14, plan.bottom - 12},
-         state.healPlan.blockedReason, kAmber, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, plan);
+        DrawTitle(hdc, plan, "Dry-run action plan", state.healPlan.executionMode, fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Status", DisplayToken(state.healPlan.status), kText},
+            {"Action", DisplayToken(state.healPlan.actionName), kCyan},
+            {"Target", state.healPlan.targetName, kText},
+            {"Readiness", Percent(state.healPlan.readinessScore), kText},
+            {"Expected gain", Memory(state.healPlan.expectedGainMB) + " estimated", kText},
+        };
+        int y = plan.top + 62;
+        for (const auto& row : rows) {
+            InfoRow(hdc, plan, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        const int blockedTop = plan.bottom - 44;
+        const int preTop = y + 6;
+        const int rollbackTop = preTop + 48;
+        Text(hdc, RECT{plan.left + 14, preTop, plan.right - 14, preTop + 44},
+             "Pre-check: " + state.healPlan.preCheck, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        Text(hdc, RECT{plan.left + 14, max(rollbackTop, blockedTop - 48), plan.right - 14, blockedTop - 6},
+             "Rollback: " + state.healPlan.rollbackPlan, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        Text(hdc, RECT{plan.left + 14, blockedTop, plan.right - 14, plan.bottom - 10},
+             state.healPlan.blockedReason, kAmber, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     Panel(hdc, verify, kSurface, kBorder, 7);
-    DrawTitle(hdc, verify, "Outcome verification", "Estimates and measurements never mix", fonts);
-    InfoRow(hdc, verify, verify.top + 65, "Status", DisplayToken(state.healVerification.status), fonts);
-    InfoRow(hdc, verify, verify.top + 92, "Mode", DisplayToken(state.healVerification.mode), fonts, kAmber);
-    InfoRow(hdc, verify, verify.top + 119, "Before risk", Percent(state.healVerification.riskBefore), fonts);
-    InfoRow(hdc, verify, verify.top + 146, "After estimate", Percent(state.healVerification.riskAfterEstimate), fonts, kCyan);
-    InfoRow(hdc, verify, verify.top + 173, "Observation", to_string(state.healVerification.observationWindowSeconds) + " sec", fonts);
-    Text(hdc, RECT{verify.left + 14, verify.top + 211, verify.right - 14, verify.top + 271},
-         state.healVerification.evidence, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-    Rule(hdc, verify.left + 14, verify.bottom - 86, verify.right - 14, verify.bottom - 86);
-    Text(hdc, RECT{verify.left + 14, verify.bottom - 75, verify.right - 14, verify.bottom - 49},
-         "QUICK RESTORE: " + Upper(DisplayToken(state.agent.quickRestoreStatus)), kCyan, fonts.section);
-    Text(hdc, RECT{verify.left + 14, verify.bottom - 45, verify.right - 14, verify.bottom - 12},
-         state.agent.quickRestoreAvailable ? "Available for executed reversible actions" : "No executed actions to restore",
-         kMuted, fonts.body);
+    {
+        ClipGuard clip(hdc, verify);
+        DrawTitle(hdc, verify, "Outcome verification", "Estimates and measurements never mix", fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Status", DisplayToken(state.healVerification.status), kText},
+            {"Mode", DisplayToken(state.healVerification.mode), kAmber},
+            {"Before risk", Percent(state.healVerification.riskBefore), kText},
+            {"After estimate", Percent(state.healVerification.riskAfterEstimate), kCyan},
+            {"Observation", to_string(state.healVerification.observationWindowSeconds) + " sec", kText},
+        };
+        int y = verify.top + 62;
+        for (const auto& row : rows) {
+            InfoRow(hdc, verify, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        const int evidenceBottom = verify.bottom - 92;
+        Text(hdc, RECT{verify.left + 14, y + 6, verify.right - 14, max(y + 40, evidenceBottom)},
+             state.healVerification.evidence, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        Rule(hdc, verify.left + 14, verify.bottom - 84, verify.right - 14, verify.bottom - 84);
+        Text(hdc, RECT{verify.left + 14, verify.bottom - 76, verify.right - 14, verify.bottom - 52},
+             "QUICK RESTORE: " + Upper(DisplayToken(state.agent.quickRestoreStatus)), kCyan, fonts.section);
+        Text(hdc, RECT{verify.left + 14, verify.bottom - 48, verify.right - 14, verify.bottom - 12},
+             state.agent.quickRestoreAvailable ? "Available for executed reversible actions" : "No executed actions to restore",
+             kMuted, fonts.body);
+    }
 }
 
 void DrawExperiments(HDC hdc, const Layout& layout, const DashboardUiState& state, const DashboardUiFonts& fonts) {
     const RECT area = layout.content;
     const int gap = layout.gap;
     const int width = static_cast<int>(area.right - area.left);
-    const int topHeight = max(250, static_cast<int>(area.bottom - area.top) * 55 / 100);
+    const int topHeight = max(292, static_cast<int>(area.bottom - area.top) * 55 / 100);
     const int leftWidth = width * 58 / 100;
     RECT simulation{area.left, area.top, area.left + leftWidth, area.top + topHeight};
     RECT evidence{simulation.right + gap, area.top, area.right, area.top + topHeight};
+
     Panel(hdc, simulation, kSurface, kAmber, 7);
-    DrawTitle(hdc, simulation, "Impact simulation", "Estimated outcome - not measured proof", fonts);
-    const int half = (simulation.right - simulation.left - 42) / 2;
-    RECT before{simulation.left + 14, simulation.top + 64, simulation.left + 14 + half, simulation.top + 190};
-    RECT after{before.right + 12, before.top, simulation.right - 14, before.bottom};
-    Panel(hdc, before, kSurfaceSoft, kBorderStrong, 6);
-    Panel(hdc, after, kSurfaceSoft, kCyan, 6);
-    Text(hdc, RECT{before.left + 12, before.top + 8, before.right - 8, before.top + 32}, "CURRENT - MEASURED", kMuted, fonts.body);
-    InfoRow(hdc, before, before.top + 40, "CPU", Percent(state.benchmark.beforeCpu), fonts);
-    InfoRow(hdc, before, before.top + 67, "Memory", Percent(state.benchmark.beforeMemory), fonts);
-    InfoRow(hdc, before, before.top + 94, "Risk", Percent(state.benchmark.beforeRisk), fonts);
-    Text(hdc, RECT{after.left + 12, after.top + 8, after.right - 8, after.top + 32}, "AFTER - ESTIMATED", kCyan, fonts.body);
-    InfoRow(hdc, after, after.top + 40, "CPU", Percent(state.benchmark.afterCpuEstimate), fonts);
-    InfoRow(hdc, after, after.top + 67, "Memory", Percent(state.benchmark.afterMemoryEstimate), fonts);
-    InfoRow(hdc, after, after.top + 94, "Risk", Percent(state.benchmark.afterRiskEstimate), fonts);
-    InfoRow(hdc, simulation, simulation.top + 211, "Estimated RAM recovery", Memory(state.benchmark.recoveredRamMB), fonts, kCyan);
-    InfoRow(hdc, simulation, simulation.top + 238, "Estimated CPU drop", Number(state.benchmark.cpuDropPercent, 1) + "%", fonts);
-    InfoRow(hdc, simulation, simulation.top + 265, "Actions proposed", to_string(state.benchmark.actionsRecommended), fonts);
-    InfoRow(hdc, simulation, simulation.top + 292, "User apps touched", to_string(state.benchmark.userAppsTouched), fonts,
-            state.benchmark.userAppsTouched == 0 ? kTeal : kAmber);
-    Text(hdc, RECT{simulation.left + 14, simulation.bottom - 46, simulation.right - 14, simulation.bottom - 12},
-         "These values must not be used as a performance claim.", kAmber, fonts.section);
+    {
+        ClipGuard clip(hdc, simulation);
+        DrawTitle(hdc, simulation, "Impact simulation", "Estimated outcome - not measured proof", fonts);
+        const int half = (simulation.right - simulation.left - 42) / 2;
+        RECT before{simulation.left + 14, simulation.top + 54, simulation.left + 14 + half, simulation.top + 166};
+        RECT after{before.right + 12, before.top, simulation.right - 14, before.bottom};
+        Panel(hdc, before, kSurfaceSoft, kBorderStrong, 6);
+        Panel(hdc, after, kSurfaceSoft, kCyan, 6);
+        Text(hdc, RECT{before.left + 12, before.top + 8, before.right - 8, before.top + 28}, "CURRENT - MEASURED", kMuted, fonts.body);
+        InfoRow(hdc, before, before.top + 34, "CPU", Percent(state.benchmark.beforeCpu), fonts);
+        InfoRow(hdc, before, before.top + 58, "Memory", Percent(state.benchmark.beforeMemory), fonts);
+        InfoRow(hdc, before, before.top + 82, "Risk", Percent(state.benchmark.beforeRisk), fonts);
+        Text(hdc, RECT{after.left + 12, after.top + 8, after.right - 8, after.top + 28}, "AFTER - ESTIMATED", kCyan, fonts.body);
+        InfoRow(hdc, after, after.top + 34, "CPU", Percent(state.benchmark.afterCpuEstimate), fonts);
+        InfoRow(hdc, after, after.top + 58, "Memory", Percent(state.benchmark.afterMemoryEstimate), fonts);
+        InfoRow(hdc, after, after.top + 82, "Risk", Percent(state.benchmark.afterRiskEstimate), fonts);
+        const int rowsTop = before.bottom + 6;
+        InfoRow(hdc, simulation, rowsTop, "Estimated RAM recovery", Memory(state.benchmark.recoveredRamMB), fonts, kCyan);
+        InfoRow(hdc, simulation, rowsTop + 22, "Estimated CPU drop", Number(state.benchmark.cpuDropPercent, 1) + "%", fonts);
+        InfoRow(hdc, simulation, rowsTop + 44, "Actions proposed", to_string(state.benchmark.actionsRecommended), fonts);
+        InfoRow(hdc, simulation, rowsTop + 66, "User apps touched", to_string(state.benchmark.userAppsTouched), fonts,
+                state.benchmark.userAppsTouched == 0 ? kTeal : kAmber);
+        Text(hdc, RECT{simulation.left + 14, simulation.bottom - 30, simulation.right - 14, simulation.bottom - 8},
+             "These values must not be used as a performance claim.", kAmber, fonts.section);
+    }
 
     Panel(hdc, evidence, kSurface, kBorder, 7);
-    DrawTitle(hdc, evidence, "Research evidence", "Claim gates protect against misleading results", fonts);
-    Text(hdc, RECT{evidence.left + 14, evidence.top + 68, evidence.right - 14, evidence.top + 104},
-         "NO CLAIM", kMuted, fonts.value);
-    InfoRow(hdc, evidence, evidence.top + 118, "Current source", "Simulation only", fonts, kAmber);
-    InfoRow(hdc, evidence, evidence.top + 145, "Real repetitions", "Pending", fonts);
-    InfoRow(hdc, evidence, evidence.top + 172, "Randomized pairs", "Pending", fonts);
-    InfoRow(hdc, evidence, evidence.top + 199, "95% confidence", "Pending", fonts);
-    InfoRow(hdc, evidence, evidence.top + 226, "Safety failures", "Must equal zero", fonts);
-    InfoRow(hdc, evidence, evidence.top + 253, "Independent test", "Pending", fonts);
-    Text(hdc, RECT{evidence.left + 14, evidence.bottom - 73, evidence.right - 14, evidence.bottom - 12},
-         "A qualified claim appears only after measured campaigns pass every predefined quality and safety gate.",
-         kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, evidence);
+        DrawTitle(hdc, evidence, "Research evidence", "Claim gates protect against misleading results", fonts);
+        Text(hdc, RECT{evidence.left + 14, evidence.top + 56, evidence.right - 14, evidence.top + 96},
+             "NO CLAIM", kMuted, fonts.value);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Current source", "Simulation only", kAmber},
+            {"Real repetitions", "Pending", kText},
+            {"Randomized pairs", "Pending", kText},
+            {"95% confidence", "Pending", kText},
+            {"Safety failures", "Must equal zero", kText},
+            {"Independent test", "Pending", kText},
+        };
+        int y = evidence.top + 104;
+        for (const auto& row : rows) {
+            InfoRow(hdc, evidence, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 22;
+        }
+        Text(hdc, RECT{evidence.left + 14, max(y + 6, static_cast<int>(evidence.bottom) - 54), evidence.right - 14, evidence.bottom - 12},
+             "A qualified claim appears only after measured campaigns pass every predefined quality and safety gate.",
+             kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     const int lowerTop = simulation.bottom + gap;
     const int lowerWidth = (width - gap * 2) / 3;
@@ -756,8 +934,9 @@ void DrawExperiments(HDC hdc, const Layout& layout, const DashboardUiState& stat
         RECT card{area.left + index * (lowerWidth + gap), lowerTop,
                   area.left + index * (lowerWidth + gap) + lowerWidth, area.bottom};
         Panel(hdc, card, kSurface, index == 0 ? kCyan : kBorder, 7);
+        ClipGuard clip(hdc, card);
         DrawTitle(hdc, card, titles[index], states[index], fonts);
-        Text(hdc, RECT{card.left + 14, card.top + 68, card.right - 14, card.bottom - 12}, descriptions[index],
+        Text(hdc, RECT{card.left + 14, card.top + 64, card.right - 14, card.bottom - 12}, descriptions[index],
              kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 }
@@ -770,67 +949,111 @@ void DrawSettings(HDC hdc, const Layout& layout, const DashboardUiState& state, 
     RECT runtime{area.left, area.top, area.left + col, area.bottom};
     RECT config{runtime.right + gap, area.top, runtime.right + gap + col, area.bottom};
     RECT integrations{config.right + gap, area.top, area.right, area.bottom};
+
     Panel(hdc, runtime, kSurface, state.runtime.status == "HEALTHY" ? kTeal : kAmber, 7);
-    DrawTitle(hdc, runtime, "Runtime and storage", state.runtime.summary, fonts);
-    InfoRow(hdc, runtime, runtime.top + 68, "Health", state.runtime.status, fonts,
-            state.runtime.status == "HEALTHY" ? kTeal : kAmber);
-    InfoRow(hdc, runtime, runtime.top + 95, "Mode", state.performanceMode, fonts);
-    InfoRow(hdc, runtime, runtime.top + 122, "Model interval", to_string(state.predictIntervalSeconds) + " sec", fonts);
-    InfoRow(hdc, runtime, runtime.top + 149, "Cache", to_string(state.cacheSeconds) + " sec", fonts);
-    InfoRow(hdc, runtime, runtime.top + 176, "Model success", Percent(state.runtime.modelSuccessRate), fonts);
-    InfoRow(hdc, runtime, runtime.top + 203, "Fallback", Percent(state.runtime.fallbackRate), fonts,
-            state.runtime.fallbackRate > 20.0 ? kAmber : kTeal);
-    InfoRow(hdc, runtime, runtime.top + 230, "Prediction latency", Number(state.runtime.avgPredictionLatencyMs, 0) + " ms", fonts);
-    InfoRow(hdc, runtime, runtime.top + 257, "SQLite", state.storageReady ? "HEALTHY" : "OFFLINE", fonts,
-            state.storageReady ? kTeal : kRed);
-    InfoRow(hdc, runtime, runtime.top + 284, "Write queue", to_string(state.pendingWrites), fonts);
-    InfoRow(hdc, runtime, runtime.top + 311, "Storage success", Percent(state.runtime.storageSuccessRate), fonts);
-    InfoRow(hdc, runtime, runtime.top + 338, "Agent", state.agent.status, fonts);
-    InfoRow(hdc, runtime, runtime.top + 365, "Tray icon", state.agent.trayIconReady ? "READY" : "NOT READY", fonts);
-    Text(hdc, RECT{runtime.left + 14, runtime.bottom - 74, runtime.right - 14, runtime.bottom - 12},
-         "Last failure: " + state.runtime.lastFailure, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, runtime);
+        DrawTitle(hdc, runtime, "Runtime and storage", state.runtime.summary, fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Health", state.runtime.status, state.runtime.status == "HEALTHY" ? kTeal : kAmber},
+            {"Mode", state.performanceMode, kText},
+            {"Model interval", to_string(state.predictIntervalSeconds) + " sec", kText},
+            {"Cache", to_string(state.cacheSeconds) + " sec", kText},
+            {"Model success", Percent(state.runtime.modelSuccessRate), kText},
+            {"Fallback", Percent(state.runtime.fallbackRate), state.runtime.fallbackRate > 20.0 ? kAmber : kTeal},
+            {"Prediction latency", Number(state.runtime.avgPredictionLatencyMs, 0) + " ms", kText},
+            {"SQLite", state.storageReady ? "HEALTHY" : "OFFLINE", state.storageReady ? kTeal : kRed},
+            {"Write queue", to_string(state.pendingWrites), kText},
+            {"Storage success", Percent(state.runtime.storageSuccessRate), kText},
+            {"Agent", state.agent.status, kText},
+            {"Tray icon", state.agent.trayIconReady ? "READY" : "NOT READY", kText},
+        };
+        int y = runtime.top + 64;
+        for (const auto& row : rows) {
+            InfoRow(hdc, runtime, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{runtime.left + 14, runtime.bottom - 64, runtime.right - 14, runtime.bottom - 12},
+             "Last failure: " + state.runtime.lastFailure, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     Panel(hdc, config, kSurface, kBorder, 7);
-    DrawTitle(hdc, config, "Monitoring configuration", "Read from config.txt at startup", fonts);
-    InfoRow(hdc, config, config.top + 68, "CPU threshold", to_string(state.cpuThreshold) + "%", fonts);
-    InfoRow(hdc, config, config.top + 95, "Memory threshold", to_string(state.memoryThreshold) + "%", fonts);
-    InfoRow(hdc, config, config.top + 122, "Disk free threshold", to_string(state.diskThreshold) + "%", fonts);
-    InfoRow(hdc, config, config.top + 149, "Warning risk", to_string(state.warningThreshold) + "%", fonts);
-    InfoRow(hdc, config, config.top + 176, "Critical risk", to_string(state.criticalThreshold) + "%", fonts);
-    InfoRow(hdc, config, config.top + 203, "Scenario label", Upper(state.system.scenarioLabel), fonts);
-    Rule(hdc, config.left + 14, config.top + 239, config.right - 14, config.top + 239);
-    Text(hdc, RECT{config.left + 14, config.top + 252, config.right - 14, config.top + 278}, "ACTION CONTROLS", kFaint, fonts.body);
-    InfoRow(hdc, config, config.top + 282, "Execution", state.actionExecutionEnabled ? "ENABLED" : "DISABLED", fonts,
-            state.actionExecutionEnabled ? kAmber : kTeal);
-    InfoRow(hdc, config, config.top + 309, "Global lock", state.actionGlobalDisable ? "ON" : "OFF", fonts,
-            state.actionGlobalDisable ? kTeal : kAmber);
-    InfoRow(hdc, config, config.top + 336, "Online policy", state.onlinePolicyEnabled ? "ENABLED" : "DISABLED", fonts);
-    InfoRow(hdc, config, config.top + 363, "Promoted", state.onlinePolicyPromoted ? "YES" : "NO", fonts);
-    Text(hdc, RECT{config.left + 14, config.bottom - 74, config.right - 14, config.bottom - 12},
-         "Restart the application after editing config.txt. Safety settings intentionally cannot be changed from this dashboard.",
-         kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, config);
+        DrawTitle(hdc, config, "Monitoring configuration", "Read from config.txt at startup", fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"CPU threshold", to_string(state.cpuThreshold) + "%", kText},
+            {"Memory threshold", to_string(state.memoryThreshold) + "%", kText},
+            {"Disk free threshold", to_string(state.diskThreshold) + "%", kText},
+            {"Warning risk", to_string(state.warningThreshold) + "%", kText},
+            {"Critical risk", to_string(state.criticalThreshold) + "%", kText},
+            {"Scenario label", Upper(state.system.scenarioLabel), kText},
+        };
+        int y = config.top + 64;
+        for (const auto& row : rows) {
+            InfoRow(hdc, config, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Rule(hdc, config.left + 14, y + 12, config.right - 14, y + 12);
+        Text(hdc, RECT{config.left + 14, y + 22, config.right - 14, y + 44}, "ACTION CONTROLS", kFaint, fonts.body);
+        const tuple<const char*, string, COLORREF> controlRows[] = {
+            {"Execution", state.actionExecutionEnabled ? "ENABLED" : "DISABLED", state.actionExecutionEnabled ? kAmber : kTeal},
+            {"Global lock", state.actionGlobalDisable ? "ON" : "OFF", state.actionGlobalDisable ? kTeal : kAmber},
+            {"Online policy", state.onlinePolicyEnabled ? "ENABLED" : "DISABLED", kText},
+            {"Promoted", state.onlinePolicyPromoted ? "YES" : "NO", kText},
+        };
+        y += 50;
+        for (const auto& row : controlRows) {
+            InfoRow(hdc, config, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{config.left + 14, config.bottom - 64, config.right - 14, config.bottom - 12},
+             "Restart the application after editing config.txt. Safety settings intentionally cannot be changed from this dashboard.",
+             kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 
     Panel(hdc, integrations, kSurface, kBorder, 7);
-    DrawTitle(hdc, integrations, "Cooperative integrations", "Opt-in and capability detected", fonts);
-    InfoRow(hdc, integrations, integrations.top + 68, "Browser bridge", state.browserIntegrationEnabled ? "ENABLED" : "OFF", fonts,
-            state.browserIntegrationEnabled ? kCyan : kMuted);
-    InfoRow(hdc, integrations, integrations.top + 95, "BITS adapter", state.bitsIntegrationEnabled ? "ENABLED" : "OFF", fonts,
-            state.bitsIntegrationEnabled ? kCyan : kMuted);
-    InfoRow(hdc, integrations, integrations.top + 122, "Prefetch", state.prefetchEnabled ? "ENABLED" : "OFF", fonts,
-            state.prefetchEnabled ? kCyan : kMuted);
-    Rule(hdc, integrations.left + 14, integrations.top + 158, integrations.right - 14, integrations.top + 158);
-    Text(hdc, RECT{integrations.left + 14, integrations.top + 171, integrations.right - 14, integrations.top + 197}, "BACKGROUND AGENT", kFaint, fonts.body);
-    InfoRow(hdc, integrations, integrations.top + 203, "Status", state.agent.status, fonts);
-    InfoRow(hdc, integrations, integrations.top + 230, "Silent monitor", state.agent.silentMonitoring ? "ACTIVE" : "OFF", fonts);
-    InfoRow(hdc, integrations, integrations.top + 257, "Start on boot", state.agent.startOnBootConfigured ? "CONFIGURED" : "OPTIONAL", fonts);
-    InfoRow(hdc, integrations, integrations.top + 284, "Dashboard", state.agent.dashboardVisible ? "VISIBLE" : "HIDDEN", fonts);
-    InfoRow(hdc, integrations, integrations.top + 311, "Quick Restore", state.agent.quickRestoreAvailable ? "AVAILABLE" : "IDLE", fonts);
-    Rule(hdc, integrations.left + 14, integrations.top + 348, integrations.right - 14, integrations.top + 348);
-    Text(hdc, RECT{integrations.left + 14, integrations.top + 361, integrations.right - 14, integrations.top + 387}, "MODEL CONTRACT", kFaint, fonts.body);
-    InfoRow(hdc, integrations, integrations.top + 393, "Readiness", DisplayToken(state.modelReadiness), fonts);
-    InfoRow(hdc, integrations, integrations.top + 420, "Feature count", to_string(state.modelFeatureCount), fonts);
-    Text(hdc, RECT{integrations.left + 14, integrations.bottom - 74, integrations.right - 14, integrations.bottom - 12},
-         "Model built: " + state.modelGeneratedAt, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    {
+        ClipGuard clip(hdc, integrations);
+        DrawTitle(hdc, integrations, "Cooperative integrations", "Opt-in and capability detected", fonts);
+        const tuple<const char*, string, COLORREF> rows[] = {
+            {"Browser bridge", state.browserIntegrationEnabled ? "ENABLED" : "OFF", state.browserIntegrationEnabled ? kCyan : kMuted},
+            {"BITS adapter", state.bitsIntegrationEnabled ? "ENABLED" : "OFF", state.bitsIntegrationEnabled ? kCyan : kMuted},
+            {"Prefetch", state.prefetchEnabled ? "ENABLED" : "OFF", state.prefetchEnabled ? kCyan : kMuted},
+        };
+        int y = integrations.top + 64;
+        for (const auto& row : rows) {
+            InfoRow(hdc, integrations, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Rule(hdc, integrations.left + 14, y + 12, integrations.right - 14, y + 12);
+        Text(hdc, RECT{integrations.left + 14, y + 22, integrations.right - 14, y + 44}, "BACKGROUND AGENT", kFaint, fonts.body);
+        const tuple<const char*, string, COLORREF> agentRows[] = {
+            {"Status", state.agent.status, kText},
+            {"Silent monitor", state.agent.silentMonitoring ? "ACTIVE" : "OFF", kText},
+            {"Start on boot", state.agent.startOnBootConfigured ? "CONFIGURED" : "OPTIONAL", kText},
+            {"Dashboard", state.agent.dashboardVisible ? "VISIBLE" : "HIDDEN", kText},
+            {"Quick Restore", state.agent.quickRestoreAvailable ? "AVAILABLE" : "IDLE", kText},
+        };
+        y += 50;
+        for (const auto& row : agentRows) {
+            InfoRow(hdc, integrations, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Rule(hdc, integrations.left + 14, y + 12, integrations.right - 14, y + 12);
+        Text(hdc, RECT{integrations.left + 14, y + 22, integrations.right - 14, y + 44}, "MODEL CONTRACT", kFaint, fonts.body);
+        const tuple<const char*, string, COLORREF> modelRows[] = {
+            {"Readiness", DisplayToken(state.modelReadiness), kText},
+            {"Feature count", to_string(state.modelFeatureCount), kText},
+        };
+        y += 50;
+        for (const auto& row : modelRows) {
+            InfoRow(hdc, integrations, y, get<0>(row), get<1>(row), fonts, get<2>(row));
+            y += 24;
+        }
+        Text(hdc, RECT{integrations.left + 14, max(y + 6, static_cast<int>(integrations.bottom) - 58), integrations.right - 14, integrations.bottom - 12},
+             "Model built: " + state.modelGeneratedAt, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
 }
 
 } // namespace
@@ -885,14 +1108,11 @@ bool HitTestDashboardManualCanary(const RECT& client, int x, int y, DashboardVie
     const Layout layout = BuildLayout(client);
     const RECT area = layout.content;
     const int width = static_cast<int>(area.right - area.left);
-    const int height = static_cast<int>(area.bottom - area.top);
-    const int summaryHeight = height < 640 ? 54 : 60;
-    const int metricHeight = height < 640 ? 92 : 108;
-    const int bodyTop = area.top + summaryHeight + layout.gap + metricHeight + layout.gap;
+    const int bodyTop = OverviewBodyTop(area, layout.gap);
     const int rightWidth = max(300, min(365, width / 3));
     const int leftRight = area.right - rightWidth - layout.gap;
     const RECT opportunity{leftRight + layout.gap, bodyTop, area.right, area.bottom};
-    const int footerTop = max(static_cast<int>(opportunity.top) + 420, static_cast<int>(opportunity.bottom) - 70);
-    const RECT button{opportunity.left + 14, footerTop, opportunity.right - 14, footerTop + 27};
+    const int footerTop = opportunity.bottom - OpportunityFooterHeight();
+    const RECT button{opportunity.left + 12, footerTop - 4, opportunity.right - 12, opportunity.bottom - 8};
     return x >= button.left && x <= button.right && y >= button.top && y <= button.bottom;
 }

@@ -54,6 +54,8 @@ private:
     bool StartEpisode(const EpisodeTelemetryInput& input, long long timestampMs, const std::string& reason, std::string& error);
     bool CloseActiveEpisode(long long timestampMs, const std::string& reason, std::string& error);
     bool WriteSummary(const EpisodeTelemetryInput& input, long long timestampMs, std::string& error);
+    bool WriteQoeOutcome(const EpisodeTelemetryInput& input, long long timestampMs, std::string& error);
+    bool WriteEpisodeLabel(long long timestampMs, std::string& error);
     bool WriteCollectorHealth(const EpisodeTelemetryInput& input, long long timestampMs, std::string& error);
     bool Execute(const char* sql, std::string& error) const;
     struct RobustBaseline {
@@ -75,4 +77,6 @@ private:
     std::deque<double> memoryHistory_;
     std::deque<double> diskHistory_;
     unsigned long sequence_ = 0;
+    unsigned long measuredOutcomeCount_ = 0;
+    bool episodeImpactObserved_ = false;
 };

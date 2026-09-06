@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 from typing import Dict, List, Sequence, Tuple
@@ -9,6 +10,11 @@ import joblib
 import numpy as np
 
 from labeling import LABELS, label_to_risk
+from feature_engineering_v3 import (
+    FEATURE_NAMES_V3,
+    build_features_v3,
+    window_from_runtime_payload,
+)
 
 WINDOW = 8
 DEFAULT_CPU_TH = 80
