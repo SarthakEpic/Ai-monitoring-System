@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent / "python"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "python"))
 
 from certification_runner import CertificationError, build_report, validate_locked_episodes
 from locked_split import create_locked_manifest, write_locked_manifest

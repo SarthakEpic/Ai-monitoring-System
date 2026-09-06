@@ -1,10 +1,13 @@
 import json
 import shutil
+import sys
 import unittest
 from pathlib import Path
 
 import joblib
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 from labeling import label_to_risk
 from model_features import FEATURE_NAMES, WINDOW, build_prediction_payload, predict_probability_from_runtime_file

@@ -49,3 +49,6 @@ sqlite/*.zip
 
 # Preserved generated artifacts from a moved workspace
 build-legacy-*/
+
+# Personal future-development notes (kept local)
+notes/

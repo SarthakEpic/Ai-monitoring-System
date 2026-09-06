@@ -8,8 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-SCRIPT = ROOT / "runtime_performance_summary.py"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = REPO_ROOT / "scripts" / "runtime_performance_summary.py"
 
 
 class RuntimePerformanceSummaryTests(unittest.TestCase):

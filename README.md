@@ -89,6 +89,17 @@ Win32 dashboard, local logs, and evidence history
 
 The code is C++20 and Win32 with bundled SQLite. Python is used for training and local research inference. The native bundle validator and actuator service are present as safety-boundary work, but their end-to-end production paths are intentionally blocked.
 
+### Repository layout
+
+```text
+src/               C++ sources and headers (application, service, browser host)
+tests/             Native C++ test executables and Python unit tests
+scripts/           Python training, inference, and telemetry summary scripts
+third_party/sqlite Bundled SQLite amalgamation, compiled once for all targets
+tools/             PowerShell development, verification, and packaging scripts
+python/            Research evaluation package (calibration, drift, certification)
+```
+
 ## Safety model
 
 The project defaults to safe observation:
@@ -100,19 +111,19 @@ The project defaults to safe observation:
 
 A recommendation is not an action. The dashboard records why a target is protected or why an action is blocked. The actuator service validates bounded protocol messages, replay state, proof records, and canary rules, then rejects mutation until the missing signed proof and measured verification workflow exists.
 
-See [the local release status](docs/LOCAL_RELEASE_STATUS.md) for the exact working scope and deferred work.
+See [the local release status](docs/LOCAL_RELEASE_STATUS.md) for the exact working scope and safety boundaries.
 
 ## Training a local research model
 
 Run the application long enough to collect telemetry, use controlled labels when appropriate, then train a local model:
 
 ```powershell
-python set_training_label.py normal
-python set_training_label.py warning
-python set_training_label.py critical
-python set_training_label.py recovery
+python scripts\set_training_label.py normal
+python scripts\set_training_label.py warning
+python scripts\set_training_label.py critical
+python scripts\set_training_label.py recovery
 
-python train_model.py `
+python scripts\train_model.py `
   --db build\Debug\monitor.db `
   --model build\ai_model.joblib `
   --meta build\ai_model_meta.json `
@@ -134,16 +145,12 @@ The latest local release verification passed 26 native tests, 41 Python tests, a
 
 ## Documentation
 
-- [Local release status and deferred work](docs/LOCAL_RELEASE_STATUS.md)
-- [Current next steps](docs/NEXT_STEPS.md)
+- [Local release status](docs/LOCAL_RELEASE_STATUS.md)
 - [Architecture](ARCHITECTURE_V2.md)
 - [Threat model](THREAT_MODEL.md)
-- [Phase 1 acceptance evidence](docs/PHASE1_ACCEPTANCE.md)
-- [Phase 2 acceptance evidence](docs/PHASE2_ACCEPTANCE.md)
-- [Phase 3 implementation status](docs/PHASE3_STATUS.md)
-- [Phase 4 release controls](docs/PHASE4_STATUS.md)
-- [Data collection guide](DATA_COLLECTION.md)
-- [Production-readiness checklist](PRODUCTION_READINESS.md)
+- [Data collection guide](docs/design/DATA_COLLECTION.md)
+- [Safety policy](docs/design/SAFETY_POLICY.md)
+- [Failure behaviour](docs/design/FAILURE_CASES.md)
 
 ## Before a public release
 

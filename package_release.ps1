@@ -47,12 +47,12 @@ $runtimeFiles = @(
     "build\$Configuration\PredictiveAutoHealBrowserHost.exe",
     "build\$Configuration\Aegis99ActuatorService.exe",
     "config.txt", "install_actuator_service.ps1", "install_startup.ps1", "install_browser_integration.ps1", "tools\run_development_package.ps1",
-    "predict_model.py", "inference_service.py", "model_features.py", "labeling.py", "set_training_label.py",
-    "training_data_summary.py", "process_genome_summary.py", "user_intent_summary.py", "decision_audit_summary.py",
-    "heal_plan_summary.py", "heal_verification_summary.py", "safety_policy_summary.py", "runtime_health_summary.py",
-    "adaptive_baseline_summary.py", "autopilot_summary.py", "benchmark_lab.py", "training_label.txt", "requirements.txt",
-    "README.md", "THREAT_MODEL.md", "PRODUCTION_READINESS.md", "FAILURE_CASES.md", "DATA_COLLECTION.md",
-    "docs\LOCAL_RELEASE_STATUS.md", "docs\PHASE4_STATUS.md", "docs\PHASE3_STATUS.md", "docs\DATA_CONTRACT_V3.md"
+    "scripts\predict_model.py", "scripts\inference_service.py", "scripts\model_features.py", "scripts\labeling.py", "scripts\set_training_label.py",
+    "scripts\training_data_summary.py", "scripts\process_genome_summary.py", "scripts\user_intent_summary.py", "scripts\decision_audit_summary.py",
+    "scripts\heal_plan_summary.py", "scripts\heal_verification_summary.py", "scripts\safety_policy_summary.py", "scripts\runtime_health_summary.py",
+    "scripts\adaptive_baseline_summary.py", "scripts\autopilot_summary.py", "scripts\benchmark_lab.py", "training_label.txt", "requirements.txt",
+    "README.md", "THREAT_MODEL.md", "docs\design\FAILURE_CASES.md", "docs\design\DATA_COLLECTION.md",
+    "docs\design\SAFETY_POLICY.md", "docs\LOCAL_RELEASE_STATUS.md", "docs\DATA_CONTRACT_V3.md"
 )
 
 if ($DevelopmentDryRun) {

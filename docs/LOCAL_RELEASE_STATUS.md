@@ -1,6 +1,6 @@
-# Aegis-99 Local Release Status
+# PredictiveAutoHeal Local Release Status
 
-Updated: 2026-09-06
+Updated: 2026-09-07
 
 ## What works locally
 
@@ -8,6 +8,10 @@ Updated: 2026-09-06
 - A local Python inference worker can display **research-only** model predictions when `ai_model.joblib` is staged beside the application. The UI separates that model source from threshold fallback, and neither source can authorize an action.
 - The native actuator service, proof ledger, bounded protocol validation, replay protection, guardian, canary, and rollback primitives build and have automated tests.
 - The project has a fresh reproducible CMake build at this repository location. The prior moved-path build artifacts are preserved in `build-legacy-20260906`.
+
+## Repository layout (2026-09-07 restructure)
+
+Sources, tests, and helper scripts now live in dedicated directories: `src/` for C++ code, `tests/` for native and Python tests, `scripts/` for Python training and summary tools, and `third_party/sqlite` for the single bundled SQLite amalgamation. The amalgamation compiles once as a static library instead of once per target. No runtime behaviour changed; the safety configuration is untouched.
 
 ## Intentionally unavailable
 
@@ -20,11 +24,13 @@ The application therefore remains `NOT_CERTIFIED` and defaults to `MONITOR_ONLY`
 
 ## Latest local verification
 
-- Fresh Debug CMake build succeeded after the repository move.
-- 26 native CTest targets and 41 Python tests passed.
+- Fresh Debug CMake build succeeded after the repository restructure.
+- 27 native CTest targets (including the new ChaosRecoveryTests) and 41 Python tests passed.
 - Development packaging passed and records `development_unsigned_not_deployable`.
-- A 15-second hidden startup smoke test started monitoring, the local inference worker, and runtime logging. It recorded only monitor-only/simulation behavior.
-- The current locally trained model has 288 heuristic samples and 68.06% validation accuracy. It is explicitly `research_only`.
+
+## Chaos and recovery coverage
+
+`ChaosRecoveryTests` verifies the threat-model guarantees that the happy-path suites do not: a corrupt action journal or telemetry database fails closed, a failed pre-action journal write blocks execution, hostile or malformed configuration values resolve to safe defaults, and a target exiting mid-action is handled without crashing.
 
 ## Run it
 
@@ -38,10 +44,3 @@ The launcher builds the project, stages any locally trained model from `build\`,
 .\tools\run_development.ps1 -NoLaunch
 .\tools\run_all_checks.ps1 -Configuration Debug -BuildParallelism 1
 ```
-
-## Deferred work
-
-1. Replace the development Python/joblib and JSON-file bridge with a signed native inference process and strict IPC.
-2. Connect a signed proof producer, trusted service execution, measured canary, durable rollback, and dashboard approval into one end-to-end manual-canary workflow.
-3. Collect independent locked QoE/action episodes and run certification without changing the frozen rules after viewing results.
-4. Perform real multi-device, installer, recovery, security, and soak validation before any public release claim.

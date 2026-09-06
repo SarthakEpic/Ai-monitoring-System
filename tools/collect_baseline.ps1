@@ -85,7 +85,8 @@ Get-Content -LiteralPath (Join-Path $repositoryRoot "config.txt") | ForEach-Obje
 }
 
 $runtimeDatabasePath = Join-Path (Split-Path -Parent $binary) "monitor.db"
-$runtimePerformance = Get-RuntimePerformance -DatabasePath $runtimeDatabasePath -SummaryScript (Join-Path $repositoryRoot "runtime_performance_summary.py")
+$runtimePerformance = Get-RuntimePerformance -DatabasePath $runtimeDatabasePath -SummaryScript (Join-Path $repositoryRoot "scripts
+untime_performance_summary.py")
 
 $modelMetadataPath = Join-Path $repositoryRoot "build\ai_model_meta.json"
 $modelId = "not_present"

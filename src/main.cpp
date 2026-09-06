@@ -28,11 +28,13 @@
 #include "BenchmarkProof.h"
 #include "CooperativeIntegrations.h"
 #include "AppConfig.h"
+#include "AppSupport.h"
 #include "DecisionEngine.h"
 #include "DashboardCommandController.h"
 #include "EpisodeTelemetryStore.h"
 #include "HealingVerifier.h"
 #include "ImpactLearning.h"
+#include "InferenceHost.h"
 #include "InferenceProtocol.h"
 #include "LowEndAutopilot.h"
 #include "MetricsPipeline.h"
@@ -63,9 +65,6 @@ constexpr double DEFAULT_AI_ALERT_THRESHOLD = 65.0;
 constexpr double DEFAULT_AI_ALERT_CLEAR_THRESHOLD = 55.0;
 constexpr int DEFAULT_AI_ALERT_TRIGGER_STREAK = 3;
 constexpr int DEFAULT_AI_ALERT_CLEAR_STREAK = 3;
-constexpr int AI_MODEL_RETRY_COUNT = 1;
-constexpr int AI_MODEL_RETRY_DELAY_MS = 60;
-constexpr int DEFAULT_AI_MODEL_TIMEOUT_MS = 8000;
 constexpr int DEFAULT_AI_MODEL_CACHE_TTL_TICKS = 30;
 constexpr UINT WM_TRAYICON_MESSAGE = WM_APP + 42;
 constexpr UINT ID_TRAY_OPEN_DASHBOARD = 5001;
@@ -147,7 +146,6 @@ ShadowPolicyDecision g_shadowPolicyDecision;
 OnlinePolicyDecision g_onlinePolicyDecision;
 
 mutex g_dataMutex;
-mutex g_logMutex;
 
 HFONT gFontTitle = NULL;
 HFONT gFontSection = NULL;
@@ -180,8 +178,7 @@ RuntimeStateStore g_runtimeStateStore;
 unique_ptr<RuntimeOrchestrator> g_runtimeOrchestrator;
 long long g_tick = 0;
 DashboardView g_dashboardView = DashboardView::Overview;
-PROCESS_INFORMATION g_inferenceServiceProcess{};
-bool g_inferenceServiceActive = false;
+InferenceServiceHost g_inferenceService;
 NOTIFYICONDATAW g_trayIcon{};
 bool g_trayIconInstalled = false;
 atomic<int> g_quickRestoreRequests = 0;
@@ -201,13 +198,6 @@ string ShortenText(const string& text, size_t maxLen) {
 
 string ToDisplayToken(string text) {
     replace(text.begin(), text.end(), '_', ' ');
-    return text;
-}
-
-string ToUpperAscii(string text) {
-    transform(text.begin(), text.end(), text.begin(), [](unsigned char ch) {
-        return static_cast<char>(toupper(ch));
-    });
     return text;
 }
 
@@ -240,12 +230,6 @@ int ResolveModeDefaultPredictInterval(const string& mode) {
     if (mode == "HIGH_PERFORMANCE") return 3;
     if (mode == "BALANCED") return 6;
     return DEFAULT_AI_PREDICT_INTERVAL_TICKS;
-}
-
-int ResolveModeDefaultTimeoutMs(const string& mode) {
-    if (mode == "HIGH_PERFORMANCE") return 5000;
-    if (mode == "BALANCED") return 6500;
-    return DEFAULT_AI_MODEL_TIMEOUT_MS;
 }
 
 int ResolveModeDefaultCacheTtlTicks(const string& mode) {
@@ -297,8 +281,6 @@ DeviceSupportDescriptor BuildDeviceSupportDescriptor() {
     descriptor.powerMode = power.ACLineStatus == AC_LINE_ONLINE ? "AC" : "BATTERY_OR_UNKNOWN";
     return descriptor;
 }
-wstring GetExecutableDir();
-string ResolveExistingPathString(const vector<fs::path>& candidates);
 
 string NormalizeScenarioLabel(string label) {
     label = ToUpperAscii(label);
@@ -330,70 +312,10 @@ string ReadScenarioLabel() {
     return NormalizeScenarioLabel(label);
 }
 
-wstring WidenAscii(const string& text) {
-    return wstring(text.begin(), text.end());
-}
-
-wstring GetExecutableDir() {
-    wchar_t path[MAX_PATH];
-    DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return L".";
-    return fs::path(path).parent_path().wstring();
-}
-
-wstring ResolveExistingPath(const vector<wstring>& candidates) {
-    for (const auto& candidate : candidates) {
-        if (!candidate.empty() && fs::exists(candidate)) {
-            return candidate;
-        }
-    }
-    return candidates.empty() ? L"" : candidates.front();
-}
-
-string ResolveExistingPathString(const vector<fs::path>& candidates) {
-    for (const auto& candidate : candidates) {
-        if (!candidate.empty() && fs::exists(candidate)) {
-            return candidate.string();
-        }
-    }
-    return candidates.empty() ? "" : candidates.front().string();
-}
-
 void ShowAlert(const string& message) {
     MessageBeep(MB_ICONWARNING);
     MessageBoxA(nullptr, message.c_str(), "AI Alert", MB_OK | MB_ICONWARNING);
 }
-
-string JsonEscape(const string& value) {
-    string escaped;
-    escaped.reserve(value.size());
-    for (char ch : value) {
-        switch (ch) {
-        case '\\': escaped += "\\\\"; break;
-        case '"': escaped += "\\\""; break;
-        case '\n': escaped += "\\n"; break;
-        case '\r': escaped += "\\r"; break;
-        case '\t': escaped += "\\t"; break;
-        default: escaped.push_back(ch); break;
-        }
-    }
-    return escaped;
-}
-
-void AppendRuntimeLog(const string& event, const map<string, string>& fields) {
-    lock_guard<mutex> lock(g_logMutex);
-    const fs::path logPath = fs::path(GetExecutableDir()) / L"runtime_events.jsonl";
-    ofstream file(logPath, ios::app);
-    if (!file) return;
-
-    const auto now = system_clock::to_time_t(system_clock::now());
-    file << "{\"ts\":" << now << ",\"event\":\"" << JsonEscape(event) << "\"";
-    for (const auto& [key, value] : fields) {
-        file << ",\"" << JsonEscape(key) << "\":\"" << JsonEscape(value) << "\"";
-    }
-    file << "}\n";
-}
-
 
 bool ConfigBool(const string& key, bool defaultValue) {
     return g_config.GetInt(key, defaultValue ? 1 : 0) != 0;
@@ -515,238 +437,6 @@ double ComputeFallbackProbability(double cpu, double mem, double disk, int cpuTh
 
     double score = (cpuScore * 0.42) + (memScore * 0.42) + (diskScore * 0.16);
     return ClampDouble(score, 0.0, 100.0);
-}
-
-ModelPrediction ReadModelPrediction() {
-    const fs::path exeDir = GetExecutableDir();
-    const wstring scriptPath = ResolveExistingPath({
-        (exeDir / L"predict_model.py").wstring(),
-        (exeDir.parent_path() / L"predict_model.py").wstring(),
-        (exeDir.parent_path().parent_path() / L"predict_model.py").wstring(),
-        L"predict_model.py",
-        L"..\\predict_model.py",
-        L"..\\..\\predict_model.py",
-    });
-    const wstring modelPath = ResolveExistingPath({
-        (exeDir / L"ai_model.joblib").wstring(),
-        (exeDir.parent_path() / L"ai_model.joblib").wstring(),
-        (exeDir.parent_path().parent_path() / L"ai_model.joblib").wstring(),
-        L"ai_model.joblib",
-        L"..\\ai_model.joblib",
-    });
-    const wstring inputPath = ResolveExistingPath({
-        (exeDir / L"runtime_features.json").wstring(),
-        (exeDir.parent_path() / L"runtime_features.json").wstring(),
-        L"runtime_features.json",
-    });
-    const wstring outputPath = (exeDir / L"ai_prediction.txt").wstring();
-    const wstring pythonExe = WidenAscii(g_config.GetString("PYTHON_EXE", "python"));
-
-    const wstring command =
-        L"cmd.exe /S /C \"\"" + pythonExe +
-        L"\" \"" + scriptPath +
-        L"\" --input \"" + inputPath +
-        L"\" --model \"" + modelPath +
-        L"\" > \"" + outputPath + L"\"\"";
-
-    vector<wchar_t> cmdBuffer(command.begin(), command.end());
-    cmdBuffer.push_back(L'\0');
-
-    STARTUPINFOW si{};
-    PROCESS_INFORMATION pi{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-
-    BOOL ok = CreateProcessW(
-        nullptr,
-        cmdBuffer.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &si,
-        &pi
-    );
-
-    ModelPrediction failed;
-    if (!ok) return failed;
-
-    string performanceMode = ResolvePerformanceMode();
-    int defaultTimeoutMs = ResolveModeDefaultTimeoutMs(performanceMode);
-    const DWORD timeoutMs = static_cast<DWORD>(max(1000, g_config.GetInt("AI_MODEL_TIMEOUT_MS", defaultTimeoutMs)));
-    DWORD waitResult = WaitForSingleObject(pi.hProcess, timeoutMs);
-    if (waitResult == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        DeleteFileW(outputPath.c_str());
-        return failed;
-    }
-
-    DWORD exitCode = 1;
-    GetExitCodeProcess(pi.hProcess, &exitCode);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-
-    if (exitCode != 0) {
-        DeleteFileW(outputPath.c_str());
-        return failed;
-    }
-
-    ifstream file(outputPath);
-    string text((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
-
-    DeleteFileW(outputPath.c_str());
-
-    return ParseModelPredictionText(text);
-}
-
-ModelPrediction ReadModelPredictionWithRetry() {
-    for (int attempt = 0; attempt < AI_MODEL_RETRY_COUNT; ++attempt) {
-        ModelPrediction prediction = ReadModelPrediction();
-        if (prediction.risk >= 0.0) return prediction;
-
-        if (attempt + 1 < AI_MODEL_RETRY_COUNT) {
-            this_thread::sleep_for(milliseconds(AI_MODEL_RETRY_DELAY_MS));
-        }
-    }
-    return ModelPrediction{};
-}
-
-bool UseNativeBundleInference() {
-    return ToUpperAscii(g_config.GetString("AI_INFERENCE_MODE", "SERVICE")) == "NATIVE_BUNDLE";
-}
-bool UsePersistentInferenceService() {
-    string mode = ToUpperAscii(g_config.GetString("AI_INFERENCE_MODE", "SERVICE"));
-    return mode == "SERVICE" || mode == "PERSISTENT_SERVICE";
-}
-
-bool IsInferenceServiceRunning() {
-    if (!g_inferenceServiceActive) return false;
-
-    DWORD exitCode = 1;
-    if (!GetExitCodeProcess(g_inferenceServiceProcess.hProcess, &exitCode)) {
-        g_inferenceServiceActive = false;
-        return false;
-    }
-
-    if (exitCode == STILL_ACTIVE) return true;
-
-    CloseHandle(g_inferenceServiceProcess.hThread);
-    CloseHandle(g_inferenceServiceProcess.hProcess);
-    g_inferenceServiceProcess = PROCESS_INFORMATION{};
-    g_inferenceServiceActive = false;
-    return false;
-}
-
-bool StartInferenceService() {
-    if (!UsePersistentInferenceService()) return false;
-    if (IsInferenceServiceRunning()) return true;
-
-    const fs::path exeDir = GetExecutableDir();
-    const wstring scriptPath = ResolveExistingPath({
-        (exeDir / L"inference_service.py").wstring(),
-        (exeDir.parent_path() / L"inference_service.py").wstring(),
-        (exeDir.parent_path().parent_path() / L"inference_service.py").wstring(),
-        L"inference_service.py",
-        L"..\\inference_service.py",
-        L"..\\..\\inference_service.py",
-    });
-    const wstring modelPath = ResolveExistingPath({
-        (exeDir / L"ai_model.joblib").wstring(),
-        (exeDir.parent_path() / L"ai_model.joblib").wstring(),
-        (exeDir.parent_path().parent_path() / L"ai_model.joblib").wstring(),
-        L"ai_model.joblib",
-        L"..\\ai_model.joblib",
-    });
-    const wstring inputPath = (exeDir / L"runtime_features.json").wstring();
-    const wstring outputPath = (exeDir / L"ai_prediction_service.json").wstring();
-
-    if (scriptPath.empty() || modelPath.empty() || !fs::exists(scriptPath) || !fs::exists(modelPath)) {
-        AppendRuntimeLog("inference_service_unavailable", {
-            {"script", fs::path(scriptPath).string()},
-            {"model", fs::path(modelPath).string()},
-        });
-        return false;
-    }
-
-    const wstring pythonExe = WidenAscii(g_config.GetString("PYTHON_EXE", "python"));
-    const int pollMs = max(200, g_config.GetInt("AI_SERVICE_POLL_MS", 1000));
-    const wstring command =
-        L"\"" + pythonExe +
-        L"\" \"" + scriptPath +
-        L"\" --input \"" + inputPath +
-        L"\" --model \"" + modelPath +
-        L"\" --output \"" + outputPath +
-        L"\" --poll-ms " + to_wstring(pollMs);
-
-    vector<wchar_t> cmdBuffer(command.begin(), command.end());
-    cmdBuffer.push_back(L'\0');
-
-    STARTUPINFOW si{};
-    PROCESS_INFORMATION pi{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-
-    BOOL ok = CreateProcessW(
-        nullptr,
-        cmdBuffer.data(),
-        nullptr,
-        nullptr,
-        FALSE,
-        CREATE_NO_WINDOW,
-        nullptr,
-        nullptr,
-        &si,
-        &pi
-    );
-
-    if (!ok) {
-        AppendRuntimeLog("inference_service_start_failed", {
-            {"script", fs::path(scriptPath).string()},
-            {"model", fs::path(modelPath).string()},
-        });
-        return false;
-    }
-
-    g_inferenceServiceProcess = pi;
-    g_inferenceServiceActive = true;
-    AppendRuntimeLog("inference_service_started", {
-        {"script", fs::path(scriptPath).filename().string()},
-        {"poll_ms", to_string(pollMs)},
-    });
-    return true;
-}
-
-void StopInferenceService() {
-    if (!g_inferenceServiceActive) return;
-
-    DWORD exitCode = 1;
-    if (GetExitCodeProcess(g_inferenceServiceProcess.hProcess, &exitCode) && exitCode == STILL_ACTIVE) {
-        TerminateProcess(g_inferenceServiceProcess.hProcess, 0);
-        WaitForSingleObject(g_inferenceServiceProcess.hProcess, 1000);
-    }
-
-    CloseHandle(g_inferenceServiceProcess.hThread);
-    CloseHandle(g_inferenceServiceProcess.hProcess);
-    g_inferenceServiceProcess = PROCESS_INFORMATION{};
-    g_inferenceServiceActive = false;
-}
-
-ModelPrediction ReadServicePrediction() {
-    ModelPrediction failed;
-    const fs::path outputPath = fs::path(GetExecutableDir()) / L"ai_prediction_service.json";
-    if (!fs::exists(outputPath)) return failed;
-
-    ifstream file(outputPath);
-    if (!file) return failed;
-
-    string text((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
-    return ParseModelPredictionText(text);
 }
 
 double ReadCurrentProcessCpuTimeMs() {
@@ -884,11 +574,11 @@ void MonitorThread(HWND hwnd) {
     decisionPolicy.allowlistCsv = g_config.GetString("AUTO_HEAL_ALLOWLIST", "");
     decisionPolicy.denylistCsv = g_config.GetString("AUTO_HEAL_DENYLIST", "");
     const wstring runtimeFeaturesPath = (fs::path(GetExecutableDir()) / L"runtime_features.json").wstring();
-    const bool preferInferenceService = UsePersistentInferenceService();
+    const bool preferInferenceService = UsePersistentInferenceService(g_config);
     const bool allowProcessFallback = g_config.GetInt("AI_SERVICE_FALLBACK_TO_PROCESS", 1) != 0;
 
     if (preferInferenceService) {
-        StartInferenceService();
+        g_inferenceService.StartService(g_config, AppendRuntimeLog);
     }
 
     bool lastAlert = false;
@@ -1128,14 +818,14 @@ void MonitorThread(HWND hwnd) {
             const auto predictionStart = steady_clock::now();
             predictionPath = "attempted";
 
-            if (UseNativeBundleInference()) {
+            if (UseNativeBundleInference(g_config)) {
                 // A missing or invalid signed native bundle must fail closed. Python/joblib
                 // and polled JSON are research-only and never run in this production mode.
                 predictionPath = "native_bundle";
                 predictionFailure = "verified native bundle unavailable; monitor-only";
             } else {
                 if (preferInferenceService) {
-                    if (StartInferenceService()) {
+                    if (g_inferenceService.StartService(g_config, AppendRuntimeLog)) {
                         predictionPath = "service";
                         modelPrediction = ReadServicePrediction();
                         if (modelPrediction.risk < 0.0) predictionFailure = "service did not return a usable prediction";
@@ -1143,7 +833,7 @@ void MonitorThread(HWND hwnd) {
                 }
                 if (modelPrediction.risk < 0.0 && (!preferInferenceService || allowProcessFallback)) {
                     predictionPath = "process";
-                    modelPrediction = ReadModelPredictionWithRetry();
+                    modelPrediction = RunOneShotModelPrediction(g_config, AppendRuntimeLog);
                     if (modelPrediction.risk < 0.0 && predictionFailure == "none") predictionFailure = "one-shot prediction failed";
                 }
             }
@@ -1588,7 +1278,7 @@ void MonitorThread(HWND hwnd) {
             currentPredictionPath,
             shouldRunModel && modelPrediction.risk >= 0.0,
             predictionLatencyMs,
-            IsInferenceServiceRunning(),
+            g_inferenceService.IsServiceRunning(),
             predictionFailure
         );
 
@@ -1596,7 +1286,7 @@ void MonitorThread(HWND hwnd) {
             snapshot.timestamp,
             currentSource,
             currentPredictionPath,
-            IsInferenceServiceRunning(),
+            g_inferenceService.IsServiceRunning(),
             g_storage.IsReady()
         );
 
@@ -1614,7 +1304,7 @@ void MonitorThread(HWND hwnd) {
                 snapshot.timestamp,
                 currentSource,
                 currentPredictionPath,
-                IsInferenceServiceRunning(),
+                g_inferenceService.IsServiceRunning(),
                 g_storage.IsReady()
             );
             const bool runtimePerformanceOk = g_storage.LogRuntimePerformance(runtimeHealthSample);
@@ -1630,7 +1320,7 @@ void MonitorThread(HWND hwnd) {
                 snapshot.timestamp,
                 currentSource,
                 currentPredictionPath,
-                IsInferenceServiceRunning(),
+                g_inferenceService.IsServiceRunning(),
                 g_storage.IsReady()
             );        }
 
@@ -2069,7 +1759,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             g_running = false;
             if (g_monitorThread.joinable()) g_monitorThread.join();
         }
-        StopInferenceService();
+        g_inferenceService.StopService();
         g_pipeline.Stop();
         if (gFontTitle) DeleteObject(gFontTitle);
         if (gFontSection) DeleteObject(gFontSection);
