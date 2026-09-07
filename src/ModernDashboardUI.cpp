@@ -81,6 +81,8 @@ void Fill(HDC hdc, const RECT& bounds, COLORREF color) {
     DeleteObject(brush);
 }
 
+void Rule(HDC hdc, int x1, int y1, int x2, int y2, COLORREF color);
+
 void Panel(HDC hdc, const RECT& bounds, COLORREF fill, COLORREF border = kBorder, int radius = 8) {
     HBRUSH brush = CreateSolidBrush(fill);
     HPEN pen = CreatePen(PS_SOLID, 1, border);
@@ -91,6 +93,10 @@ void Panel(HDC hdc, const RECT& bounds, COLORREF fill, COLORREF border = kBorder
     SelectObject(hdc, oldBrush);
     DeleteObject(pen);
     DeleteObject(brush);
+    // Subtle top highlight gives large panels a sense of depth without alpha.
+    if (bounds.right - bounds.left > 160 && bounds.bottom - bounds.top > 40) {
+        Rule(hdc, bounds.left + radius, bounds.top + 1, bounds.right - radius, bounds.top + 1, RGB(52, 74, 90));
+    }
 }
 
 void Rule(HDC hdc, int x1, int y1, int x2, int y2, COLORREF color = kBorder) {
@@ -178,6 +184,17 @@ COLORREF RiskFill(const string& level) {
     return kGreenSoft;
 }
 
+// Blend `fg` over `bg`; backgrounds are known constants so this stands in for
+// alpha blending, which plain GDI does not offer.
+COLORREF Blend(COLORREF fg, COLORREF bg, double t) {
+    t = max(0.0, min(1.0, t));
+    return RGB(
+        static_cast<int>(GetRValue(bg) + (GetRValue(fg) - GetRValue(bg)) * t),
+        static_cast<int>(GetGValue(bg) + (GetGValue(fg) - GetGValue(bg)) * t),
+        static_cast<int>(GetBValue(bg) + (GetBValue(fg) - GetBValue(bg)) * t)
+    );
+}
+
 Layout BuildLayout(const RECT& client) {
     Layout layout;
     const int width = client.right - client.left;
@@ -253,7 +270,8 @@ const char* ViewName(DashboardView view) {
     return "Overview";
 }
 
-void DrawChrome(HDC hdc, const RECT& client, const Layout& layout, const DashboardUiState& state, DashboardView view, const DashboardUiFonts& fonts) {
+void DrawChrome(HDC hdc, const RECT& client, const Layout& layout, const DashboardUiState& state, DashboardView view,
+                const DashboardUiFonts& fonts, const POINT* mouse) {
     Fill(hdc, client, kCanvas);
     Fill(hdc, RECT{0, 0, layout.sidebarWidth, client.bottom}, kSidebar);
     Fill(hdc, RECT{layout.sidebarWidth, 0, client.right, layout.topbarHeight}, kTopbar);
@@ -290,16 +308,27 @@ void DrawChrome(HDC hdc, const RECT& client, const Layout& layout, const Dashboa
         DashboardView::Experiments,
         DashboardView::Settings,
     };
+    int hoverIndex = -1;
+    if (mouse != nullptr) {
+        const POINT pt{*mouse};
+        for (int index = 0; index < 6; ++index) {
+            const RECT nav = NavRect(layout, index);
+            if (PtInRect(&nav, pt)) hoverIndex = index;
+        }
+    }
     for (int index = 0; index < 6; ++index) {
         const RECT nav = NavRect(layout, index);
         const bool active = view == views[index];
+        const bool hovered = hoverIndex == index && !active;
         if (active) {
             Panel(hdc, nav, RGB(12, 48, 64), RGB(28, 102, 126), 6);
             Fill(hdc, RECT{nav.left, nav.top + 5, nav.left + 3, nav.bottom - 5}, kCyan);
+        } else if (hovered) {
+            Panel(hdc, nav, RGB(16, 33, 45), RGB(34, 58, 72), 6);
         }
-        DrawNavIcon(hdc, nav, index, active ? kCyan : kMuted);
+        DrawNavIcon(hdc, nav, index, active ? kCyan : hovered ? kText : kMuted);
         Text(hdc, RECT{nav.left + 42, nav.top, nav.right - 8, nav.bottom},
-             ViewName(views[index]), active ? kText : kMuted, fonts.body);
+             ViewName(views[index]), active || hovered ? kText : kMuted, fonts.body);
     }
 
     const int statusTop = min(static_cast<int>(client.bottom) - layout.footerHeight - 152, layout.topbarHeight + 360);
@@ -314,21 +343,42 @@ void DrawChrome(HDC hdc, const RECT& client, const Layout& layout, const Dashboa
          "Processes: " + to_string(state.system.processCount), kMuted, fonts.body);
 }
 
-void DrawSparkline(HDC hdc, const RECT& bounds, const deque<double>& history, COLORREF color, double maximum = 100.0) {
+void DrawSparkline(HDC hdc, const RECT& bounds, const deque<double>& history, COLORREF color, double maximum = 100.0,
+                   double fill = 0.0) {
     if (history.size() < 2) return;
-    HPEN pen = CreatePen(PS_SOLID, 2, color);
-    const HGDIOBJ old = SelectObject(hdc, pen);
     const int width = max(1, static_cast<int>(bounds.right - bounds.left));
     const int height = max(1, static_cast<int>(bounds.bottom - bounds.top));
+    vector<POINT> points(history.size());
     for (size_t index = 0; index < history.size(); ++index) {
-        const int x = bounds.left + static_cast<int>(index * width / max<size_t>(1, history.size() - 1));
+        points[index].x = bounds.left + static_cast<int>(index * width / (history.size() - 1));
         const double normalized = Clamp(history[index], 0.0, maximum) / maximum;
-        const int y = bounds.bottom - static_cast<int>(normalized * height);
-        if (index == 0) MoveToEx(hdc, x, y, nullptr);
-        else LineTo(hdc, x, y);
+        points[index].y = bounds.bottom - static_cast<int>(normalized * height);
     }
+    if (fill > 0.0) {
+        vector<POINT> polygon = points;
+        polygon.push_back(POINT{points.back().x, bounds.bottom - 1});
+        polygon.push_back(POINT{points.front().x, bounds.bottom - 1});
+        HBRUSH brush = CreateSolidBrush(Blend(color, kSurface, fill));
+        const HGDIOBJ oldBrush = SelectObject(hdc, brush);
+        const HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        Polygon(hdc, polygon.data(), static_cast<int>(polygon.size()));
+        SelectObject(hdc, oldPen);
+        SelectObject(hdc, oldBrush);
+        DeleteObject(brush);
+    }
+    HPEN pen = CreatePen(PS_SOLID, 2, color);
+    const HGDIOBJ old = SelectObject(hdc, pen);
+    Polyline(hdc, points.data(), static_cast<int>(points.size()));
     SelectObject(hdc, old);
     DeleteObject(pen);
+    const POINT last = points.back();
+    const HGDIOBJ oldPen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    HBRUSH dot = CreateSolidBrush(color);
+    const HGDIOBJ oldBrush = SelectObject(hdc, dot);
+    Ellipse(hdc, last.x - 3, last.y - 3, last.x + 3, last.y + 3);
+    SelectObject(hdc, oldBrush);
+    SelectObject(hdc, oldPen);
+    DeleteObject(dot);
 }
 
 void DrawMetric(HDC hdc, const RECT& bounds, const string& label, const string& value, const string& note,
@@ -340,7 +390,7 @@ void DrawMetric(HDC hdc, const RECT& bounds, const string& label, const string& 
     Text(hdc, RECT{bounds.left + 14, bounds.top + 22, bounds.right - 8, bounds.top + 60}, value, kText, fonts.value);
     const RECT sparkBand{bounds.left + 14, bounds.top + 62, bounds.right - 12, bounds.bottom - 28};
     if (RectVisible(sparkBand)) {
-        DrawSparkline(hdc, sparkBand, history, accent, maximum);
+        DrawSparkline(hdc, sparkBand, history, accent, maximum, 0.22);
     }
     Text(hdc, RECT{bounds.left + 14, bounds.bottom - 24, bounds.right - 8, bounds.bottom - 6}, note, kFaint, fonts.body);
 }
@@ -355,8 +405,22 @@ void DrawTitle(HDC hdc, const RECT& panel, const string& title, const string& su
 void DrawChart(HDC hdc, const RECT& bounds, const DashboardUiState& state, const DashboardUiFonts& fonts) {
     Panel(hdc, bounds, kSurface, kBorder, 7);
     DrawTitle(hdc, bounds, "System activity", "Last 30 samples  |  measured", fonts);
-    Text(hdc, RECT{bounds.right - 256, bounds.top + 8, bounds.right - 14, bounds.top + 30},
-         "CPU   MEMORY   DISK FREE", kMuted, fonts.body, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    const struct { const char* label; COLORREF color; } legend[] = {
+        {"CPU", kCyan}, {"MEMORY", kTeal}, {"DISK FREE", kAmber},
+    };
+    int legendX = bounds.right - 14;
+    for (int index = 2; index >= 0; --index) {
+        const string label = legend[index].label;
+        SIZE textSize{};
+        const HGDIOBJ oldFont = SelectObject(hdc, fonts.body);
+        GetTextExtentPoint32A(hdc, label.c_str(), static_cast<int>(label.size()), &textSize);
+        SelectObject(hdc, oldFont);
+        legendX -= textSize.cx;
+        Text(hdc, RECT{legendX, bounds.top + 8, legendX + textSize.cx + 2, bounds.top + 30}, label, kMuted, fonts.body);
+        legendX -= 14;
+        Fill(hdc, RECT{legendX, bounds.top + 14, legendX + 8, bounds.top + 22}, legend[index].color);
+        legendX -= 20;
+    }
     RECT chart{bounds.left + 42, bounds.top + 60, bounds.right - 14, bounds.bottom - 20};
     for (int index = 0; index <= 4; ++index) {
         const int y = chart.top + index * (chart.bottom - chart.top) / 4;
@@ -364,9 +428,9 @@ void DrawChart(HDC hdc, const RECT& bounds, const DashboardUiState& state, const
         Text(hdc, RECT{bounds.left + 6, y - 10, chart.left - 5, y + 10},
              to_string(100 - index * 25), kFaint, fonts.body, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
     }
-    DrawSparkline(hdc, chart, state.cpuHistory, kCyan);
-    DrawSparkline(hdc, chart, state.memoryHistory, kTeal);
-    DrawSparkline(hdc, chart, state.diskHistory, kAmber);
+    DrawSparkline(hdc, chart, state.cpuHistory, kCyan, 100.0, 0.10);
+    DrawSparkline(hdc, chart, state.memoryHistory, kTeal, 100.0, 0.10);
+    DrawSparkline(hdc, chart, state.diskHistory, kAmber, 100.0, 0.10);
 }
 
 vector<ProcessSnapshot> RankedProcesses(const DashboardUiState& state) {
@@ -388,7 +452,7 @@ void DrawProcessTable(HDC hdc, const RECT& bounds, const DashboardUiState& state
     Fill(hdc, RECT{bounds.left + 1, tableTop, bounds.right - 1, tableTop + rowHeight}, kSurfaceRaised);
     const int width = bounds.right - bounds.left - 28;
     const int x0 = bounds.left + 14;
-    const int columns[] = {0, 28, 44, 55, 66, 77, 88, 100};
+    const int columns[] = {0, 27, 43, 53, 63, 73, 81, 89};
     const char* labels[] = {"PROCESS", "ROLE", "CPU", "RAM", "CRIT", "SAFETY", "GAIN", "RECOMMENDATION"};
     for (int index = 0; index < 8; ++index) {
         const int left = x0 + width * columns[index] / 100;
@@ -403,6 +467,9 @@ void DrawProcessTable(HDC hdc, const RECT& bounds, const DashboardUiState& state
         const ProcessSnapshot& process = rows[row];
         const int y = tableTop + rowHeight * (row + 1);
         if ((row % 2) != 0) Fill(hdc, RECT{bounds.left + 1, y, bounds.right - 1, y + rowHeight}, kSurfaceSoft);
+        if (row + 1 < count) {
+            Rule(hdc, bounds.left + 8, y + rowHeight, bounds.right - 8, y + rowHeight, RGB(21, 37, 49));
+        }
         const string criticality = process.isForeground || process.matchesUserIntent ? "HIGH" :
             (process.isRecentlyActive || process.importanceScore >= 70.0 ? "MED" : "LOW");
         const string values[] = {
@@ -439,8 +506,12 @@ void DrawOpportunity(HDC hdc, const RECT& bounds, const DashboardUiState& state,
     const bool blocked = !state.onlinePolicy.eligible || state.actionGlobalDisable || !state.actionExecutionEnabled;
     Panel(hdc, bounds, kSurface, blocked ? kAmber : kTeal, 7);
     ClipGuard clip(hdc, bounds);
-    DrawTitle(hdc, bounds, "Optimization opportunity", "Shadow recommendation - not executed", fonts);
-    RECT status{bounds.right - 144, bounds.top + 9, bounds.right - 12, bounds.top + 34};
+    // Title stays clear of the status chip pinned to the panel's top-right corner.
+    Text(hdc, RECT{bounds.left + 14, bounds.top + 8, bounds.right - 100, bounds.top + 34},
+         "Optimization opportunity", kText, fonts.section);
+    Text(hdc, RECT{bounds.left + 14, bounds.top + 31, bounds.right - 100, bounds.top + 54},
+         "Shadow recommendation - not executed", kMuted, fonts.body);
+    RECT status{bounds.right - 88, bounds.top + 9, bounds.right - 12, bounds.top + 34};
     Panel(hdc, status, blocked ? kAmberSoft : kGreenSoft, blocked ? kAmber : kTeal, 5);
     Text(hdc, status, blocked ? "LOCKED" : "ELIGIBLE", blocked ? kAmber : kTeal, fonts.body,
          DT_CENTER | DT_SINGLELINE | DT_VCENTER);
@@ -475,11 +546,16 @@ void DrawOpportunity(HDC hdc, const RECT& bounds, const DashboardUiState& state,
         y += 10;
         Text(hdc, RECT{bounds.left + 14, y, bounds.right - 14, y + 18}, "WHY THIS ACTION", kFaint, fonts.body);
         y += 18;
-        const int textTop = y;
-        const int mid = textTop + max(20, (contentBottom - textTop) / 2);
-        Text(hdc, RECT{bounds.left + 14, textTop, bounds.right - 14, mid - 2},
-             state.rootCauseDetail, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
-        Text(hdc, RECT{bounds.left + 14, mid, bounds.right - 14, max(mid + 18, contentBottom)},
+        RECT textWidth{bounds.left + 14, 0, bounds.right - 14, 0};
+        string whyText = state.rootCauseDetail;
+        HGDIOBJ measureFont = SelectObject(hdc, fonts.body);
+        DrawTextA(hdc, whyText.c_str(), static_cast<int>(whyText.size()), &textWidth,
+                  DT_LEFT | DT_WORDBREAK | DT_CALCRECT | DT_NOPREFIX);
+        SelectObject(hdc, measureFont);
+        const int whyBottom = min(contentBottom - 18, y + static_cast<int>(textWidth.bottom - textWidth.top));
+        Text(hdc, RECT{bounds.left + 14, y, bounds.right - 14, max(y + 18, whyBottom)},
+             whyText, kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        Text(hdc, RECT{bounds.left + 14, max(y + 18, whyBottom), bounds.right - 14, contentBottom},
              "Blocked: " + state.blockedReason, blocked ? kAmber : kMuted, fonts.body,
              DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
@@ -514,7 +590,8 @@ void DrawFooter(HDC hdc, const RECT& client, const Layout& layout, const Dashboa
         const int left = footer.left + index * cellWidth;
         if (index > 0) Rule(hdc, left, footer.top + 10, left, footer.bottom - 10, kBorder);
         Text(hdc, RECT{left + 12, footer.top + 7, left + cellWidth - 8, footer.top + 29}, labels[index], kFaint, fonts.body);
-        Text(hdc, RECT{left + 12, footer.top + 28, left + cellWidth - 8, footer.bottom - 7}, values[index], colors[index], fonts.section);
+        Fill(hdc, RECT{left + 12, footer.top + 40, left + 18, footer.top + 46}, colors[index]);
+        Text(hdc, RECT{left + 24, footer.top + 28, left + cellWidth - 8, footer.bottom - 7}, values[index], colors[index], fonts.section);
     }
 }
 
@@ -731,7 +808,7 @@ void DrawIntelligence(HDC hdc, const Layout& layout, const DashboardUiState& sta
             {"Confidence", Percent(state.baseline.confidence), kText},
             {"Dominant drift", DisplayToken(state.baseline.dominantMetric), kText},
             {"Anomaly", Percent(state.baseline.anomalyScore), kText},
-            {"CPU / memory baseline", Percent(state.baseline.cpuMean) + "  /  " + Percent(state.baseline.memoryMean), kText},
+            {"Baselines", Percent(state.baseline.cpuMean) + "  /  " + Percent(state.baseline.memoryMean), kText},
         };
         int y = baseline.top + 60;
         for (const auto& row : rows) {
@@ -745,9 +822,11 @@ void DrawIntelligence(HDC hdc, const Layout& layout, const DashboardUiState& sta
 
 void DrawGate(HDC hdc, const RECT& panel, int y, const string& label, bool passed, const DashboardUiFonts& fonts) {
     Fill(hdc, RECT{panel.left + 14, y + 6, panel.left + 22, y + 14}, passed ? kTeal : kAmber);
-    Text(hdc, RECT{panel.left + 31, y, panel.right - 90, y + 22}, label, kText, fonts.body);
-    Text(hdc, RECT{panel.right - 86, y, panel.right - 14, y + 22}, passed ? "PASS" : "BLOCK", passed ? kTeal : kAmber,
-         fonts.body, DT_RIGHT | DT_SINGLELINE | DT_VCENTER);
+    Text(hdc, RECT{panel.left + 31, y, panel.right - 100, y + 22}, label, kText, fonts.body);
+    RECT pill{panel.right - 88, y - 1, panel.right - 14, y + 21};
+    Panel(hdc, pill, passed ? kGreenSoft : kAmberSoft, passed ? kTeal : kAmber, 9);
+    Text(hdc, pill, passed ? "PASS" : "BLOCK", passed ? kTeal : kAmber, fonts.body,
+         DT_CENTER | DT_SINGLELINE | DT_VCENTER);
 }
 
 void DrawSafety(HDC hdc, const Layout& layout, const DashboardUiState& state, const DashboardUiFonts& fonts) {
@@ -888,8 +967,8 @@ void DrawExperiments(HDC hdc, const Layout& layout, const DashboardUiState& stat
         InfoRow(hdc, after, after.top + 58, "Memory", Percent(state.benchmark.afterMemoryEstimate), fonts);
         InfoRow(hdc, after, after.top + 82, "Risk", Percent(state.benchmark.afterRiskEstimate), fonts);
         const int rowsTop = before.bottom + 6;
-        InfoRow(hdc, simulation, rowsTop, "Estimated RAM recovery", Memory(state.benchmark.recoveredRamMB), fonts, kCyan);
-        InfoRow(hdc, simulation, rowsTop + 22, "Estimated CPU drop", Number(state.benchmark.cpuDropPercent, 1) + "%", fonts);
+        InfoRow(hdc, simulation, rowsTop, "RAM recovery", Memory(state.benchmark.recoveredRamMB), fonts, kCyan);
+        InfoRow(hdc, simulation, rowsTop + 22, "CPU drop", Number(state.benchmark.cpuDropPercent, 1) + "%", fonts);
         InfoRow(hdc, simulation, rowsTop + 44, "Actions proposed", to_string(state.benchmark.actionsRecommended), fonts);
         InfoRow(hdc, simulation, rowsTop + 66, "User apps touched", to_string(state.benchmark.userAppsTouched), fonts,
                 state.benchmark.userAppsTouched == 0 ? kTeal : kAmber);
@@ -1007,8 +1086,8 @@ void DrawSettings(HDC hdc, const Layout& layout, const DashboardUiState& state, 
             InfoRow(hdc, config, y, get<0>(row), get<1>(row), fonts, get<2>(row));
             y += 24;
         }
-        Text(hdc, RECT{config.left + 14, config.bottom - 64, config.right - 14, config.bottom - 12},
-             "Restart the application after editing config.txt. Safety settings intentionally cannot be changed from this dashboard.",
+        Text(hdc, RECT{config.left + 14, config.bottom - 70, config.right - 14, config.bottom - 12},
+             "Restart after editing config.txt. Safety settings cannot be changed from this dashboard.",
              kMuted, fonts.body, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
     }
 
@@ -1058,9 +1137,10 @@ void DrawSettings(HDC hdc, const Layout& layout, const DashboardUiState& state, 
 
 } // namespace
 
-void DrawModernDashboard(HDC hdc, const RECT& client, const DashboardUiState& state, DashboardView view, const DashboardUiFonts& fonts) {
+void DrawModernDashboard(HDC hdc, const RECT& client, const DashboardUiState& state, DashboardView view, const DashboardUiFonts& fonts,
+                         const POINT* mouse) {
     const Layout layout = BuildLayout(client);
-    DrawChrome(hdc, client, layout, state, view, fonts);
+    DrawChrome(hdc, client, layout, state, view, fonts, mouse);
     switch (view) {
     case DashboardView::Overview:
         DrawOverview(hdc, layout, state, fonts);
@@ -1099,6 +1179,15 @@ DashboardView HitTestDashboardNavigation(const RECT& client, int x, int y, Dashb
         if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) return views[index];
     }
     return current;
+}
+
+bool HitTestDashboardClickable(const RECT& client, int x, int y, DashboardView current) {
+    const Layout layout = BuildLayout(client);
+    for (int index = 0; index < 6; ++index) {
+        const RECT bounds = NavRect(layout, index);
+        if (PtInRect(&bounds, POINT{x, y})) return true;
+    }
+    return HitTestDashboardManualCanary(client, x, y, current);
 }
 
 

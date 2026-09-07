@@ -111,9 +111,11 @@ void DrawModernDashboard(
     const RECT& client,
     const DashboardUiState& state,
     DashboardView view,
-    const DashboardUiFonts& fonts
+    const DashboardUiFonts& fonts,
+    const POINT* mouse = nullptr
 );
 
 DashboardView HitTestDashboardNavigation(const RECT& client, int x, int y, DashboardView current);
 bool HitTestDashboardManualCanary(const RECT& client, int x, int y, DashboardView current);
+bool HitTestDashboardClickable(const RECT& client, int x, int y, DashboardView current);
 
