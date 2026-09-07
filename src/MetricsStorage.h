@@ -25,8 +25,9 @@ public:
     bool Open(const std::string& path);
     void Close();
     bool IsReady() const;
+    bool EnforceRetention(int retentionDays, std::string& error);
     void LogSnapshot(const SystemSnapshot& snapshot);
-    void LogBatch(const std::vector<SystemSnapshot>& snapshots);
+    bool LogBatch(const std::vector<SystemSnapshot>& snapshots);
     bool LogDecisionAudit(
         const SystemSnapshot& snapshot,
         const DecisionResult& decision,

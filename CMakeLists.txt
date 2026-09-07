@@ -1,11 +1,14 @@
 cmake_minimum_required(VERSION 3.20)
-project(PredictiveAutoHeal)
+project(PredictiveAutoHeal VERSION 0.2.0 LANGUAGES C CXX)
+set(APP_VERSION "${CMAKE_PROJECT_VERSION}-dev")
+configure_file(src/version.h.in ${CMAKE_BINARY_DIR}/generated/version.h @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # Sources use flat includes ("Component.h"); tests need this to resolve them.
 include_directories(${CMAKE_SOURCE_DIR}/src)
+include_directories(${CMAKE_BINARY_DIR}/generated)
 
 if(MSVC)
     # Serialize MSVC program database writes for all targets on clean builds.
@@ -69,6 +72,7 @@ target_link_libraries(PredictiveAutoHeal PRIVATE sqlite_amalgamation)
 
 add_executable(Aegis99ActuatorService
     src/ActuatorServiceMain.cpp
+    src/ActuatorPipeServer.cpp
     src/SecureActuation.cpp
     src/ProofLedger.cpp
     src/ReliabilityGate.cpp
@@ -370,6 +374,14 @@ if(BUILD_TESTING)
     target_compile_definitions(ChaosRecoveryTests PRIVATE UNICODE _UNICODE NOMINMAX)
     target_link_libraries(ChaosRecoveryTests PRIVATE Psapi User32)
     add_test(NAME ChaosRecoveryTests COMMAND ChaosRecoveryTests)
+    add_executable(ActuatorPipeServerTests
+        tests/ActuatorPipeServerTests.cpp
+        src/ActuatorPipeServer.cpp
+    )
+    target_compile_definitions(ActuatorPipeServerTests PRIVATE UNICODE _UNICODE NOMINMAX)
+    target_link_libraries(ActuatorPipeServerTests PRIVATE Advapi32)
+    add_test(NAME ActuatorPipeServerTests COMMAND ActuatorPipeServerTests)
+    set_tests_properties(ActuatorPipeServerTests PROPERTIES TIMEOUT 90)
 endif()
 
 if(MSVC)

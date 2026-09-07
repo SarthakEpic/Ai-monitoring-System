@@ -7,11 +7,13 @@ Updated: 2026-09-07
 - Windows monitoring, local SQLite telemetry, dashboard views, system and process analysis, recommendation explanations, dry-run planning, and safety-policy reporting.
 - A local Python inference worker can display **research-only** model predictions when `ai_model.joblib` is staged beside the application. The UI separates that model source from threshold fallback, and neither source can authorize an action.
 - The native actuator service, proof ledger, bounded protocol validation, replay protection, guardian, canary, and rollback primitives build and have automated tests.
-- The project has a fresh reproducible CMake build at this repository location. The prior moved-path build artifacts are preserved in `build-legacy-20260906`.
+- The actuator pipe server uses bounded overlapped I/O: a stalled or half-open local client can delay one request by at most the I/O deadline and can no longer wedge the service. Service failures surface through a nonzero SCM exit code, a best-effort event log entry, and `%PROGRAMDATA%\Aegis99\service_last_error.txt`.
+- Reliability hardening for long-running low-end machines: `runtime_events.jsonl` rotates by size, all `monitor.db` audit and metric tables have a retention sweep (`AUDIT_RETENTION_DAYS`, default 30), every SQLite opener sets an identical WAL mode and busy timeout, and the metrics pipeline bounds its queue and retries busy writes before dropping counted batches.
+- The application records its CMake-generated version into session rows and the startup log, and `PredictiveAutoHeal.exe --smoke-test` runs a real hidden 15-second startup that CI verifies.
 
 ## Repository layout (2026-09-07 restructure)
 
-Sources, tests, and helper scripts now live in dedicated directories: `src/` for C++ code, `tests/` for native and Python tests, `scripts/` for Python training and summary tools, and `third_party/sqlite` for the single bundled SQLite amalgamation. The amalgamation compiles once as a static library instead of once per target. No runtime behaviour changed; the safety configuration is untouched.
+Sources, tests, and helper scripts now live in dedicated directories: `src/` for C++ code, `tests/` for native and Python tests, `scripts/` for Python training and summary tools, and `third_party/sqlite` for the single bundled SQLite amalgamation. The amalgamation compiles once as a static library instead of once per target. No runtime behaviour changed; the safety configuration is untouched. Regenerable artifacts and the pre-restructure legacy build have been removed; `tools/clean_workspace.ps1` clears them again on demand.
 
 ## Intentionally unavailable
 

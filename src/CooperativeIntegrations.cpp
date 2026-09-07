@@ -433,6 +433,7 @@ bool CooperativeIntegrationJournal::Open(const string& path, string& error) {
     }
 
     sqlite3_busy_timeout(db_, 5000);
+    sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     if (!EnsureSchema(error)) {
         sqlite3_close(db_);
         db_ = nullptr;

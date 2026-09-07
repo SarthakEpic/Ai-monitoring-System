@@ -307,6 +307,7 @@ bool QoeTelemetryJournal::Open(const string& path, string& error) {
         return false;
     }
     sqlite3_busy_timeout(db_, 5000);
+    sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     return EnsureSchema(error);
 }
 

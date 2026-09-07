@@ -1,8 +1,8 @@
+#include "ActuatorPipeServer.h"
 #include "SecureActuation.h"
 #include "ProofLedger.h"
 
 #include <windows.h>
-#include <sddl.h>
 
 #include <atomic>
 #include <chrono>
@@ -11,7 +11,6 @@
 
 namespace {
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\Aegis99ActuatorV1";
-constexpr DWORD kMaximumMessageBytes = 2048;
 constexpr wchar_t kServiceName[] = L"Aegis99Actuator";
 std::atomic_bool g_running{true};
 SERVICE_STATUS_HANDLE g_serviceHandle = nullptr;
@@ -21,9 +20,6 @@ long long NowEpochMs() {
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-bool ReadExact(HANDLE pipe, void* buffer, DWORD length) { DWORD received = 0; return ReadFile(pipe, buffer, length, &received, nullptr) != FALSE && received == length; }
-bool WriteExact(HANDLE pipe, const void* buffer, DWORD length) { DWORD written = 0; return WriteFile(pipe, buffer, length, &written, nullptr) != FALSE && written == length; }
-
 void ReportStatus(DWORD state, DWORD exitCode = NO_ERROR) {
     if (!g_serviceHandle) return;
     SERVICE_STATUS status{};
@@ -31,16 +27,52 @@ void ReportStatus(DWORD state, DWORD exitCode = NO_ERROR) {
     status.dwCurrentState = state;
     status.dwControlsAccepted = state == SERVICE_RUNNING ? SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN : 0;
     status.dwWin32ExitCode = exitCode;
+    status.dwWaitHint = state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING ? 10000 : 0;
     SetServiceStatus(g_serviceHandle, &status);
 }
 
-std::filesystem::path LedgerPath() {
+// Event log entries appear only when the installer registered the source, so
+// the last failure is also always written to a plain file next to the ledger:
+// a service that fails must never do so silently.
+void ReportServiceFailure(const std::wstring& message) {
+    HANDLE source = RegisterEventSourceW(nullptr, kServiceName);
+    if (source) {
+        const wchar_t* strings[] = {message.c_str()};
+        ReportEventW(source, EVENTLOG_ERROR_TYPE, 0, 0, nullptr, 1, 0, strings, nullptr);
+        DeregisterEventSource(source);
+    }
+    wchar_t programData[MAX_PATH]{};
+    if (GetEnvironmentVariableW(L"PROGRAMDATA", programData, MAX_PATH) > 0 && GetEnvironmentVariableW(L"PROGRAMDATA", programData, MAX_PATH) < MAX_PATH) {
+        std::error_code createError;
+        const std::filesystem::path directory = std::filesystem::path(programData) / L"Aegis99";
+        std::filesystem::create_directories(directory, createError);
+        const std::filesystem::path file = directory / L"service_last_error.txt";
+        FILE* handle = nullptr;
+        if (_wfopen_s(&handle, file.c_str(), L"w") == 0 && handle) {
+            fwprintf(handle, L"%lld %s\n", NowEpochMs(), message.c_str());
+            fclose(handle);
+        }
+    }
+}
+
+// The proof ledger must live under PROGRAMDATA. If that is unavailable the
+// service refuses to start rather than falling back to the process working
+// directory, which for LocalService is System32.
+std::filesystem::path LedgerPath(std::string& error) {
     wchar_t programData[MAX_PATH]{};
     const DWORD length = GetEnvironmentVariableW(L"PROGRAMDATA", programData, MAX_PATH);
-    const std::filesystem::path root = length > 0 && length < MAX_PATH ? std::filesystem::path(programData) : std::filesystem::current_path();
-    std::error_code error;
-    std::filesystem::create_directories(root / L"Aegis99", error);
-    return root / L"Aegis99" / L"proof_ledger.db";
+    if (length == 0 || length >= MAX_PATH) {
+        error = "PROGRAMDATA is unavailable";
+        return {};
+    }
+    std::error_code createError;
+    const std::filesystem::path root = std::filesystem::path(programData) / L"Aegis99";
+    std::filesystem::create_directories(root, createError);
+    if (!std::filesystem::exists(root)) {
+        error = "cannot create " + root.string() + ": " + createError.message();
+        return {};
+    }
+    return root / L"proof_ledger.db";
 }
 
 std::string HandleRequest(const std::string& payload, ReplayProtection& replay, ProofLedger& ledger) {
@@ -60,43 +92,35 @@ std::string HandleRequest(const std::string& payload, ReplayProtection& replay, 
     return "REJECT:trusted_proof_signature_required";
 }
 
-void RunPipeServer() {
+// Serves until g_running flips. Returns false when the service could not start
+// serving at all; every failure path reports through both the event log and
+// the fallback file, and the caller maps it to a nonzero SCM exit code.
+bool ServeUntilStopped() {
     ReplayProtection replay;
     ProofLedger ledger;
     std::string ledgerError;
-    if (!ledger.Open(LedgerPath().string(), ledgerError)) return;
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    SECURITY_ATTRIBUTES security{};
-    security.nLength = sizeof(security);
-    // SYSTEM and LocalService own the server; local authenticated users may only
-    // submit the bounded protocol. Remote pipe clients are rejected by creation flags.
-    ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GRGW;;;AU)", SDDL_REVISION_1, &descriptor, nullptr);
-    security.lpSecurityDescriptor = descriptor;
-    while (g_running.load()) {
-        HANDLE pipe = CreateNamedPipeW(kPipeName, PIPE_ACCESS_DUPLEX,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, kMaximumMessageBytes, kMaximumMessageBytes, 1000, descriptor ? &security : nullptr);
-        if (pipe == INVALID_HANDLE_VALUE) break;
-        const BOOL connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
-        if (connected) {
-            DWORD length = 0;
-            if (ReadExact(pipe, &length, sizeof(length)) && length > 0 && length <= kMaximumMessageBytes) {
-                std::string payload(length, '\0');
-                if (ReadExact(pipe, payload.data(), length)) {
-                    const std::string response = HandleRequest(payload, replay, ledger);
-                    const DWORD responseLength = static_cast<DWORD>(response.size());
-                    WriteExact(pipe, &responseLength, sizeof(responseLength));
-                    WriteExact(pipe, response.data(), responseLength);
-                }
-            }
-        }
-        FlushFileBuffers(pipe);
-        DisconnectNamedPipe(pipe);
-        CloseHandle(pipe);
+    const std::filesystem::path ledgerPath = LedgerPath(ledgerError);
+    if (ledgerPath.empty() || !ledger.Open(ledgerPath.string(), ledgerError)) {
+        ReportServiceFailure(std::filesystem::path(
+            "proof ledger unavailable: " + ledgerError).wstring());
+        return false;
     }
-    if (descriptor) LocalFree(descriptor);
-    ledger.Close();
+
+    ActuatorPipeServer server(kPipeName, [&replay, &ledger](const std::string& payload) {
+        return HandleRequest(payload, replay, ledger);
+    });
+    std::string serverError;
+    if (!server.Start(serverError)) {
+        ReportServiceFailure(std::filesystem::path(
+            "pipe server unavailable: " + serverError).wstring());
+        return false;
+    }
+
+    while (g_running.load()) {
+        Sleep(200);
+    }
+    server.Stop();
+    return true;
 }
 
 DWORD WINAPI ServiceControlHandler(DWORD control, DWORD, void*, void*) {
@@ -112,13 +136,24 @@ void WINAPI ServiceMain(DWORD, LPWSTR*) {
     if (!g_serviceHandle) return;
     ReportStatus(SERVICE_START_PENDING);
     ReportStatus(SERVICE_RUNNING);
-    RunPipeServer();
-    ReportStatus(SERVICE_STOPPED);
+    const bool served = ServeUntilStopped();
+    ReportStatus(SERVICE_STOPPED, served ? NO_ERROR : ERROR_WRITE_FAULT);
+}
+
+BOOL WINAPI ConsoleCtrlHandler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+        g_running.store(false);
+        return TRUE;
+    }
+    return FALSE;
 }
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc == 2 && std::wstring_view(argv[1]) == L"--console") { RunPipeServer(); return 0; }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--console") {
+        SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
+        return ServeUntilStopped() ? 0 : ERROR_WRITE_FAULT;
+    }
     SERVICE_TABLE_ENTRYW dispatchTable[] = {{const_cast<wchar_t*>(kServiceName), ServiceMain}, {nullptr, nullptr}};
     return StartServiceCtrlDispatcherW(dispatchTable) ? 0 : static_cast<int>(GetLastError());
 }

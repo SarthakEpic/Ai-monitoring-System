@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "DatabaseMigrations.h"
+#include "version.h"
 #include "sqlite3.h"
 
 namespace {
@@ -145,6 +146,7 @@ bool EpisodeTelemetryStore::Open(const std::string& path, DeviceSupportDescripto
         return false;
     }
     sqlite3_busy_timeout(db_, 5000);
+    sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     if (!Execute("PRAGMA foreign_keys = ON;", error)) {
         Close();
         return false;
@@ -236,7 +238,7 @@ bool EpisodeTelemetryStore::EnsureSession(long long timestampMs, const std::stri
         return false;
     }
     const bool sessionWritten = BindText(statement, 1, sessionId_) && BindText(statement, 2, descriptor_.deviceId) &&
-        sqlite3_bind_int64(statement, 3, timestampMs) == SQLITE_OK && BindText(statement, 4, "aegis-phase1") &&
+        sqlite3_bind_int64(statement, 3, timestampMs) == SQLITE_OK && BindText(statement, 4, APP_VERSION_STRING) &&
         BindText(statement, 5, runtimeMode) && sqlite3_step(statement) == SQLITE_DONE;
     sqlite3_finalize(statement);
     if (!sessionWritten) {

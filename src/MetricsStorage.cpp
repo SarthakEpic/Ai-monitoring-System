@@ -1,6 +1,8 @@
 #include "MetricsStorage.h"
 #include "DatabaseMigrations.h"
 
+#include <algorithm>
+#include <chrono>
 #include <ctime>
 #include <sstream>
 #include <string>
@@ -35,6 +37,10 @@ bool MetricsStorage::Open(const string& path) {
         db_ = nullptr;
         return false;
     }
+    // monitor.db is shared by several writers; keep the journal mode and busy
+    // timeout identical everywhere so one opener cannot surprise the others.
+    sqlite3_busy_timeout(db_, 5000);
+    sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
 
     return EnsureSchema();
 }
@@ -50,6 +56,39 @@ void MetricsStorage::Close() {
 bool MetricsStorage::IsReady() const {
     lock_guard<mutex> lock(dbMutex_);
     return db_ != nullptr;
+}
+
+bool MetricsStorage::EnforceRetention(int retentionDays, std::string& error) {
+    lock_guard<mutex> lock(dbMutex_);
+    if (!db_) {
+        error = "Metrics storage is not open.";
+        return false;
+    }
+    const auto nowSeconds = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const long long cutoff = nowSeconds - 24LL * 60 * 60 * max(1, retentionDays);
+    // Metric and audit tables grow one row per tick; without this sweep a
+    // long-running install slowly fills the disk of the low-end machines this
+    // project targets. runtime_performance_samples trims itself.
+    const char* tables[] = {
+        "metrics", "process_samples", "user_intent_samples", "decision_audits",
+        "heal_plans", "heal_verifications", "safety_policy_evaluations",
+        "runtime_health_samples", "adaptive_baseline_samples",
+        "low_end_autopilot_samples", "autopilot_actions",
+        "background_agent_samples", "benchmark_proof_samples",
+    };
+    string sql = "BEGIN IMMEDIATE;";
+    for (const char* table : tables) {
+        sql += " DELETE FROM " + string(table) + " WHERE time < " + to_string(cutoff) + ";";
+    }
+    sql += " COMMIT;";
+    char* message = nullptr;
+    if (sqlite3_exec(db_, sql.c_str(), nullptr, nullptr, &message) != SQLITE_OK) {
+        error = message ? message : sqlite3_errmsg(db_);
+        if (message) sqlite3_free(message);
+        sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        return false;
+    }
+    return true;
 }
 
 bool MetricsStorage::EnsureSchema() {
@@ -553,10 +592,10 @@ void MetricsStorage::LogSnapshot(const SystemSnapshot& snapshot) {
     LogBatch(vector<SystemSnapshot>{ snapshot });
 }
 
-void MetricsStorage::LogBatch(const vector<SystemSnapshot>& snapshots) {
+bool MetricsStorage::LogBatch(const vector<SystemSnapshot>& snapshots) {
     lock_guard<mutex> lock(dbMutex_);
-    if (!db_ || snapshots.empty()) return;
-    ExecuteInsertBatch(snapshots);
+    if (!db_ || snapshots.empty()) return true;
+    return ExecuteInsertBatch(snapshots);
 }
 
 bool MetricsStorage::LogDecisionAudit(

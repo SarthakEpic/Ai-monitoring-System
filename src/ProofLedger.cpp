@@ -27,6 +27,8 @@ bool ProofLedger::Open(const std::string& path, std::string& error) {
         error = db_ ? sqlite3_errmsg(db_) : "proof ledger open failed";
         return false;
     }
+    sqlite3_busy_timeout(db_, 5000);
+    sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr);
     return EnsureSchema(error);
 }
 

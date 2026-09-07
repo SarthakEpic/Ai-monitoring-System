@@ -46,6 +46,12 @@ void MetricsPipeline::Enqueue(const SystemSnapshot& snapshot) {
     {
         lock_guard<mutex> lock(mutex_);
         if (!running_) return;
+        // Drop the oldest snapshot when the queue is full: a stalled storage
+        // thread must never grow memory without limit on a low-end machine.
+        while (queue_.size() >= capacity_) {
+            queue_.pop_front();
+            droppedCount_.fetch_add(1, std::memory_order_relaxed);
+        }
         queue_.push_back(snapshot);
     }
     cv_.notify_one();
@@ -54,6 +60,10 @@ void MetricsPipeline::Enqueue(const SystemSnapshot& snapshot) {
 size_t MetricsPipeline::PendingCount() const {
     lock_guard<mutex> lock(mutex_);
     return queue_.size();
+}
+
+size_t MetricsPipeline::DroppedCount() const {
+    return droppedCount_.load(std::memory_order_relaxed);
 }
 
 void MetricsPipeline::WorkerLoop() {
@@ -78,7 +88,16 @@ void MetricsPipeline::WorkerLoop() {
         MetricsStorage* storage = storage_;
         lock.unlock();
         if (storage && !batch.empty()) {
-            storage->LogBatch(batch);
+            // A busy database is retried briefly before the batch is dropped;
+            // SQLITE_BUSY under load is common with several journal writers.
+            bool written = storage->LogBatch(batch);
+            for (int retry = 0; !written && retry < 3; ++retry) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                written = storage->LogBatch(batch);
+            }
+            if (!written) {
+                droppedCount_.fetch_add(batch.size(), std::memory_order_relaxed);
+            }
         }
         batch.clear();
         lock.lock();

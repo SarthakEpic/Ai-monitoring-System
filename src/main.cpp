@@ -2,6 +2,7 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <psapi.h>
+#include <dwmapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +36,7 @@
 #include "HealingVerifier.h"
 #include "ImpactLearning.h"
 #include "InferenceHost.h"
+#include "version.h"
 #include "InferenceProtocol.h"
 #include "LowEndAutopilot.h"
 #include "MetricsPipeline.h"
@@ -184,7 +186,10 @@ bool g_trayIconInstalled = false;
 atomic<int> g_quickRestoreRequests = 0;
 string g_quickRestoreStatus = "IDLE";
 bool g_agentStartMinimized = false;
+bool g_smokeTest = false;
 UINT g_taskbarCreatedMessage = 0;
+POINT g_mouseInClient{-1, -1};
+bool g_mouseTracked = false;
 
 double ClampDouble(double value, double lo, double hi) {
     return max(lo, min(hi, value));
@@ -461,7 +466,34 @@ double ReadCurrentProcessIoBytes() {
 
 void MonitorThread(HWND hwnd) {
     WindowsMetricsCollector collector;
-    if (!collector.Initialize()) return;
+    // A collector that fails to initialize must never look like a healthy
+    // monitor: record the degraded component, retry with backoff, and only
+    // proceed once the counters are genuinely available.
+    const auto healthTimestamp = [] {
+        return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    };
+    if (!collector.Initialize()) {
+        g_runtimeStateStore.SetComponentHealth({
+            RuntimeComponent::Collectors,
+            ComponentHealthState::Degraded,
+            RuntimeStatusCode::CollectorUnavailable,
+            "Windows counter initialization failed; retrying with backoff",
+            healthTimestamp()
+        });
+        AppendRuntimeLog("collector_init_failed", {});
+        while (g_running.load() && !collector.Initialize()) {
+            Sleep(5000);
+        }
+        if (!g_running.load()) return;
+        AppendRuntimeLog("collector_init_recovered", {});
+    }
+    g_runtimeStateStore.SetComponentHealth({
+        RuntimeComponent::Collectors,
+        ComponentHealthState::Healthy,
+        RuntimeStatusCode::Ok,
+        "Windows counters ready",
+        healthTimestamp()
+    });
     WorkloadPhaseDetector workloadDetector;
     QoeTelemetryCollector qoeCollector;
     AdaptiveSamplingConfig qoeSamplingConfig;
@@ -706,6 +738,11 @@ void MonitorThread(HWND hwnd) {
                 AppendRuntimeLog("episode_telemetry_write_failed", {{"reason", episodeWriteError}});
             }
             if ((g_tick % 300) == 0) {
+                std::string storageRetentionError;
+                const int auditRetentionDays = std::max(1, g_config.GetInt("AUDIT_RETENTION_DAYS", 30));
+                if (!g_storage.EnforceRetention(auditRetentionDays, storageRetentionError)) {
+                    AppendRuntimeLog("metrics_retention_failed", {{"reason", storageRetentionError}});
+                }
                 const long long retentionMs = static_cast<long long>(std::max(1, g_config.GetInt("EPISODE_RETENTION_DAYS", 14))) * 24LL * 60LL * 60LL * 1000LL;
                 episodeTelemetryStore.EnforceRetention(nowMs - retentionMs, episodeWriteError);
             }
@@ -1659,7 +1696,7 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
             : ToUpperAscii(ToDisplayToken(modelReadiness));
 
         const DashboardUiFonts fonts{gFontTitle, gFontSection, gFontValue, gFontSmall};
-        DrawModernDashboard(memDC, client, ui, g_dashboardView, fonts);
+        DrawModernDashboard(memDC, client, ui, g_dashboardView, fonts, g_mouseInClient.x >= 0 ? &g_mouseInClient : nullptr);
         BitBlt(hdc, 0, 0, client.right, client.bottom, memDC, 0, 0, SRCCOPY);
 
         SelectObject(memDC, oldBmp);
@@ -1672,6 +1709,38 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
 
     case WM_ERASEBKGND:
         return 1;
+
+    case WM_MOUSEMOVE: {
+        const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (pt.x != g_mouseInClient.x || pt.y != g_mouseInClient.y) {
+            g_mouseInClient = pt;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        if (!g_mouseTracked) {
+            TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+            if (TrackMouseEvent(&tme)) g_mouseTracked = true;
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_mouseTracked = false;
+        g_mouseInClient = POINT{-1, -1};
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+
+    case WM_SETCURSOR: {
+        if (LOWORD(lParam) == HTCLIENT) {
+            RECT client;
+            GetClientRect(hwnd, &client);
+            if (HitTestDashboardClickable(client, g_mouseInClient.x, g_mouseInClient.y, g_dashboardView)) {
+                SetCursor(LoadCursor(nullptr, IDC_HAND));
+            } else {
+                SetCursor(LoadCursor(nullptr, IDC_ARROW));
+            }
+            return TRUE;
+        }
+        break;
+    }
 
     case WM_LBUTTONDOWN: {
         const int x = GET_X_LPARAM(lParam);
@@ -1751,6 +1820,14 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         DestroyWindow(hwnd);
         return 0;
 
+    case WM_TIMER:
+        // The hidden smoke-test run exits cleanly after its timer fires; CI
+        // uses this to verify a real startup without opening a window.
+        if (g_smokeTest && wParam == 1) {
+            KillTimer(hwnd, 1);
+            DestroyWindow(hwnd);
+        }
+        break;
     case WM_DESTROY:
         RemoveTrayIcon();
         if (g_runtimeOrchestrator) {
@@ -1845,13 +1922,25 @@ int main() {
         return 1;
     }
 
+    // Dark window chrome to match the dashboard canvas. Older Windows versions
+    // reject these attributes, which DwmSetWindowAttribute reports harmlessly.
+    const BOOL darkTitleBar = TRUE;
+    DwmSetWindowAttribute(hwnd, 20, &darkTitleBar, sizeof(darkTitleBar)); // DWMWA_USE_IMMERSIVE_DARK_MODE
+    const COLORREF captionColor = RGB(10, 22, 32);
+    DwmSetWindowAttribute(hwnd, 35, &captionColor, sizeof(captionColor)); // DWMWA_CAPTION_COLOR
+    const COLORREF borderColor = RGB(38, 59, 73);
+    DwmSetWindowAttribute(hwnd, 34, &borderColor, sizeof(borderColor));   // DWMWA_BORDER_COLOR
+
     InstallTrayIcon(hwnd);
     const bool startHidden =
-        ConfigBool("BACKGROUND_AGENT_ENABLED", true) &&
-        (g_agentStartMinimized || ConfigBool("AGENT_START_MINIMIZED", false));
+        g_smokeTest ||
+        (ConfigBool("BACKGROUND_AGENT_ENABLED", true) &&
+         (g_agentStartMinimized || ConfigBool("AGENT_START_MINIMIZED", false)));
     ShowWindow(hwnd, startHidden ? SW_HIDE : SW_SHOW);
     if (!startHidden) UpdateWindow(hwnd);
+    if (g_smokeTest) SetTimer(hwnd, 1, 15000, nullptr);
     AppendRuntimeLog("background_agent_started", {
+        {"version", APP_VERSION_STRING},
         {"start_hidden", startHidden ? "1" : "0"},
         {"tray_icon", g_trayIconInstalled ? "1" : "0"},
         {"start_on_boot", IsStartupAgentRegistered() ? "1" : "0"},

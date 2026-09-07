@@ -8,11 +8,19 @@ jobs:
   windows-validation:
     name: Windows build, tests, and package validation
     runs-on: windows-latest
+    strategy:
+      matrix:
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/cache@v4
+        with:
+          path: build
+          key: ${{ runner.os }}-msbuild-${{ matrix.python-version }}-${{ hashFiles('CMakeLists.txt', 'src/**', 'third_party/**') }}
+          restore-keys: ${{ runner.os }}-msbuild-${{ matrix.python-version }}-
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt
       - name: Configure
@@ -23,6 +31,10 @@ jobs:
         run: ctest --test-dir build -C Debug --output-on-failure
       - name: Run Python model and benchmark tests
         run: python -m unittest discover -s tests -t .
+      - name: Hidden startup smoke test
+        run: |
+          $proc = Start-Process -FilePath "build\Debug\PredictiveAutoHeal.exe" -ArgumentList "--smoke-test" -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw "smoke test failed with exit code $($proc.ExitCode)" }
       - name: Check whitespace errors
         run: git diff --check
       - name: Package dry run
