@@ -5,6 +5,7 @@
 #include <dwmapi.h>
 
 #include <algorithm>
+#include <ctime>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -53,6 +54,7 @@
 #include "MetricsStorage.h"
 #include "ModernDashboardUI.h"
 #include "NativeModelBundle.h"
+#include "NativeFeatureEngine.h"
 #include "ObserverEffectGovernor.h"
 #include "SystemMetrics.h"
 
@@ -60,8 +62,12 @@ using namespace std;
 using namespace std::chrono;
 namespace fs = std::filesystem;
 
-constexpr size_t HISTORY_SIZE = 30;
-constexpr size_t AI_WINDOW = 8;
+constexpr size_t HISTORY_SIZE = 48;
+constexpr size_t AI_WINDOW = 32;
+// Slow-context series: one sample every SLOW_STRIDE ticks gives the model
+// roughly 30 minutes of decimated history at the stable 5 s cadence.
+constexpr size_t SLOW_STRIDE = 8;
+constexpr size_t SLOW_HISTORY = 48;
 constexpr int DEFAULT_AI_PREDICT_INTERVAL_TICKS = 10;
 constexpr double DEFAULT_AI_ALERT_THRESHOLD = 65.0;
 constexpr double DEFAULT_AI_ALERT_CLEAR_THRESHOLD = 55.0;
@@ -131,6 +137,7 @@ bool g_dryRun = true;
 RuntimeMode g_runtimeMode = RuntimeMode::MonitorOnly;
 RiskLevel g_decisionLevel = RiskLevel::Normal;
 bool g_safeToHeal = false;
+bool g_aiAbstain = false;
 int g_modelFeatureCount = 0;
 
 deque<double> g_cpuHist;
@@ -627,6 +634,7 @@ void MonitorThread(HWND hwnd) {
     DWORD lastQoeForegroundPid = 0;
     string lastObserverEffectReason;
     RollingFeatureCache featureCache(HISTORY_SIZE);
+    RollingFeatureCache slowFeatureCache(SLOW_HISTORY);
     RollingPercentileWindow inferenceLatencyWindow(60);
     ProcessCpuUsageTracker monitorProcessCpu;
     CumulativeRateTracker monitorIoRate;
@@ -747,7 +755,10 @@ void MonitorThread(HWND hwnd) {
                 episodeTelemetryStore.EnforceRetention(nowMs - retentionMs, episodeWriteError);
             }
         }
-        deque<double> cpuCopy, memCopy, diskCopy, netCopy, processCopy, topCpuCopy, topMemCopy;
+        deque<double> cpuCopy, memCopy, diskCopy, netCopy, processCopy, topCpuCopy, topMemCopy, inputLatencyCopy, ioCopy;
+        deque<double> slowCpuCopy, slowMemCopy;
+        double localHour = -1.0;
+        string topCategoryCopy;
         double aiProbLocal = 0.0;
         double aiConfidenceLocal = 0.0;
         string sourceLocal = "WARMING UP";
@@ -763,7 +774,25 @@ void MonitorThread(HWND hwnd) {
             snapshot.topProcess.cpuPercent,
             snapshot.topProcess.memoryMB,
             qoeSample.inputAvailable ? qoeSample.inputResponseMs : snapshot.netDownKBps,
+            [&snapshot] {
+                double total = 0.0;
+                for (const ProcessSnapshot& proc : snapshot.processGenome) {
+                    total += proc.ioReadKBps + proc.ioWriteKBps;
+                }
+                return total;
+            }(),
         });
+
+        const RollingFeatureSnapshot slowSnapshot = slowFeatureCache.Snapshot();
+        {
+            std::time_t nowTime = std::time(nullptr);
+            std::tm utcTime{};
+            if (gmtime_s(&utcTime, &nowTime) == 0) {
+                // UTC hour: training derives the same quantity from epoch
+                // timestamps, so the diurnal features stay consistent.
+                localHour = static_cast<double>(utcTime.tm_hour) + static_cast<double>(utcTime.tm_min) / 60.0;
+            }
+        }
 
         {
             lock_guard<mutex> lock(g_dataMutex);
@@ -815,12 +844,25 @@ void MonitorThread(HWND hwnd) {
             netCopy = featureSnapshot.network;
             processCopy = featureSnapshot.processCount;
             topCpuCopy = featureSnapshot.topProcessCpu;
-            topMemCopy = featureSnapshot.topProcessMemory;        }
+            topMemCopy = featureSnapshot.topProcessMemory;
+            inputLatencyCopy = featureSnapshot.responsivenessProxy;
+            ioCopy = featureSnapshot.ioKbps;
+            slowCpuCopy = slowSnapshot.cpu;
+            slowMemCopy = slowSnapshot.memory;
+            topCategoryCopy = snapshot.topProcess.category;        }
+
+        if (g_tick % SLOW_STRIDE == 0) {
+            slowFeatureCache.Push({
+                snapshot.cpuUsage,
+                snapshot.memoryUsage,
+                0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            });
+        }
 
         g_pipeline.Enqueue(snapshot);
         AdaptiveBaselineResult baselineResult = g_adaptiveBaseline.EvaluateAndUpdate(snapshot, baselineMinSamples, baselineSensitivity);
         const auto featurePacketStart = steady_clock::now();
-        const bool featurePacketWritten = WriteRuntimeFeaturePacket(runtimeFeaturesPath, {
+        RuntimeFeaturePacket featurePacket{
             AI_WINDOW,
             cpuTh,
             memTh,
@@ -832,7 +874,14 @@ void MonitorThread(HWND hwnd) {
             processCopy,
             topCpuCopy,
             topMemCopy,
-        });
+            inputLatencyCopy,
+            ioCopy,
+            slowCpuCopy,
+            slowMemCopy,
+            localHour,
+            topCategoryCopy,
+        };
+        const bool featurePacketWritten = WriteRuntimeFeaturePacket(runtimeFeaturesPath, featurePacket);
         const double featurePacketLatencyMs = static_cast<double>(duration_cast<milliseconds>(steady_clock::now() - featurePacketStart).count());
         if (!featurePacketWritten && (g_tick % 30) == 0) {
             AppendRuntimeLog("legacy_feature_packet_write_failed", {{"latency_ms", to_string(featurePacketLatencyMs)}});
@@ -859,7 +908,30 @@ void MonitorThread(HWND hwnd) {
                 // A missing or invalid signed native bundle must fail closed. Python/joblib
                 // and polled JSON are research-only and never run in this production mode.
                 predictionPath = "native_bundle";
-                predictionFailure = "verified native bundle unavailable; monitor-only";
+                const std::filesystem::path manifestPath = g_config.GetString("NATIVE_MODEL_MANIFEST", "native_model.manifest");
+                NativeLinearModel nativeModel;
+                std::string nativeModelId;
+                std::string bundleReason;
+                const bool requireSignature = g_config.GetInt("NATIVE_MODEL_REQUIRE_SIGNATURE", 0) != 0;
+                if (!NativeFeatureEngine::LoadBundle(manifestPath, requireSignature, nativeModel, nativeModelId, bundleReason)) {
+                    predictionFailure = "verified native bundle unavailable (" + bundleReason + "); monitor-only";
+                } else {
+                    const std::vector<double> nativeFeatures = NativeFeatureEngine::ComputeFeatures(featurePacket, nativeModel);
+                    const double nativeProbability = NativeFeatureEngine::Score(nativeFeatures, nativeModel);
+                    if (nativeProbability < 0.0) {
+                        predictionFailure = "native scorer rejected the feature packet; monitor-only";
+                    } else {
+                        modelPrediction.risk = std::clamp(nativeProbability * 100.0, 0.0, 100.0);
+                        modelPrediction.confidence = std::clamp(nativeProbability * 90.0, 0.0, 100.0);
+                        modelPrediction.predictedClass =
+                            nativeProbability >= 0.75 ? "CRITICAL" : (nativeProbability >= 0.55 ? "WARNING" : "NORMAL");
+                        modelPrediction.reason = "native_linear_v1 bundle " + nativeModelId;
+                        modelPrediction.rootCause = "native_bundle";
+                        modelPrediction.recommendedAction = nativeProbability >= 0.55 ? "increase_observation" : "monitor_only";
+                        modelPrediction.modelReadiness = "native_bundle";
+                        modelPrediction.featureCount = NativeFeatureEngine::kFeatureCount;
+                    }
+                }
             } else {
                 if (preferInferenceService) {
                     if (g_inferenceService.StartService(g_config, AppendRuntimeLog)) {
@@ -905,6 +977,7 @@ void MonitorThread(HWND hwnd) {
                 g_modelFeatureCount = 0;
                 g_recommendedAction = "monitor_only";
                 g_safeToHeal = false;
+                g_aiAbstain = false;
                 g_aiSource = "WARMING UP";
                 currentPredictionPath = "warmup";
             } else if (modelPrediction.risk >= 0.0) {
@@ -920,6 +993,7 @@ void MonitorThread(HWND hwnd) {
                 g_modelFeatureCount = modelPrediction.featureCount;
                 g_recommendedAction = modelPrediction.recommendedAction;
                 g_safeToHeal = modelPrediction.safeToHeal;
+                g_aiAbstain = modelPrediction.conformalAbstain;
                 g_aiSource = "MODEL";
                 currentPredictionPath = predictionPath == "attempted" ? "model" : predictionPath;
             } else if (lastModelPrediction.risk >= 0.0 && (g_tick - lastModelTick) <= modelCacheTtlTicks) {
@@ -933,6 +1007,7 @@ void MonitorThread(HWND hwnd) {
                 g_modelFeatureCount = lastModelPrediction.featureCount;
                 g_recommendedAction = lastModelPrediction.recommendedAction;
                 g_safeToHeal = lastModelPrediction.safeToHeal;
+                g_aiAbstain = lastModelPrediction.conformalAbstain;
                 g_aiSource = "MODEL";
                 currentPredictionPath = "cache";
             } else {
@@ -970,6 +1045,7 @@ void MonitorThread(HWND hwnd) {
         decisionContext.baselineStatus = baselineResult.status;
         decisionContext.baselineDominantMetric = baselineResult.dominantMetric;
         decisionContext.baselineReady = baselineResult.ready;
+        decisionContext.modelAbstain = g_aiAbstain;
         decisionContext.qoeAvailable = qoeSample.inputAvailable || qoeSample.pageReadAvailable || qoeSample.diskQueueAvailable || qoeSample.foregroundProgressAvailable;
         decisionContext.workloadPhase = ToString(workloadPhase);
         decisionContext.inputResponseMs = qoeSample.inputResponseMs;

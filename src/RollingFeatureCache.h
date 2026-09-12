@@ -12,6 +12,7 @@ struct RollingFeatureFrame {
     double topProcessCpu = 0.0;
     double topProcessMemory = 0.0;
     double responsivenessProxy = 0.0;
+    double ioKbps = 0.0;
 };
 
 struct RollingFeatureMeans {
@@ -23,6 +24,7 @@ struct RollingFeatureMeans {
     double topProcessCpu = 0.0;
     double topProcessMemory = 0.0;
     double responsivenessProxy = 0.0;
+    double ioKbps = 0.0;
 };
 
 struct RollingFeatureSnapshot {
@@ -34,6 +36,7 @@ struct RollingFeatureSnapshot {
     std::deque<double> topProcessCpu;
     std::deque<double> topProcessMemory;
     std::deque<double> responsivenessProxy;
+    std::deque<double> ioKbps;
     RollingFeatureMeans means;
 };
 
@@ -65,4 +68,5 @@ private:
     Series topProcessCpu_;
     Series topProcessMemory_;
     Series responsivenessProxy_;
+    Series ioKbps_;
 };

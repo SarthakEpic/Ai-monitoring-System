@@ -13,6 +13,7 @@ struct NativeModelBundlePolicy {
 struct NativeModelBundleResult {
     bool accepted = false;
     std::string modelId;
+    std::string modelFile;
     std::string reason = "bundle_not_checked";
 };
 

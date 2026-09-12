@@ -345,6 +345,10 @@ DecisionResult DecisionEngine::Evaluate(
     double aiWeight = 0.20;
     if (aiSource == "MODEL") aiWeight = 0.35 + (0.30 * confidenceFactor);
     else if (aiSource == "FALLBACK") aiWeight = 0.35;
+    // Conformal abstention: the model refused to commit to a label, so its
+    // opinion must not dominate the risk blend.  Abstentions stay visible in
+    // the audit trail through the aiReason path.
+    if (context.modelAbstain) aiWeight = min(aiWeight, 0.15);
 
     const double anomalyWeight = 0.25;
     const double pressureWeight = max(0.0, 1.0 - aiWeight - anomalyWeight);

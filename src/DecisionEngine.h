@@ -25,6 +25,7 @@ struct DecisionContext {
     std::string baselineDominantMetric = "none";
     bool baselineReady = false;
     bool qoeAvailable = false;
+    bool modelAbstain = false;
     std::string workloadPhase = "UNKNOWN";
     double inputResponseMs = 0.0;
     double systemPageReadsPerSecond = 0.0;

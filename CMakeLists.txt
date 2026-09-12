@@ -67,8 +67,10 @@ add_executable(PredictiveAutoHeal
     src/ResourceOrchestrator.cpp
     src/SystemMetrics.cpp
     src/UserIntent.cpp
+    src/NativeModelBundle.cpp
+    src/NativeFeatureEngine.cpp
 )
-target_link_libraries(PredictiveAutoHeal PRIVATE sqlite_amalgamation)
+target_link_libraries(PredictiveAutoHeal PRIVATE sqlite_amalgamation Bcrypt Wintrust)
 
 add_executable(Aegis99ActuatorService
     src/ActuatorServiceMain.cpp
@@ -94,6 +96,7 @@ add_custom_command(TARGET PredictiveAutoHeal POST_BUILD
         "${CMAKE_SOURCE_DIR}/scripts/predict_model.py"
         "${CMAKE_SOURCE_DIR}/scripts/inference_service.py"
         "${CMAKE_SOURCE_DIR}/scripts/model_features.py"
+        "${CMAKE_SOURCE_DIR}/scripts/feature_engineering_v3.py"
         "${CMAKE_SOURCE_DIR}/scripts/labeling.py"
         "${CMAKE_SOURCE_DIR}/scripts/set_training_label.py"
         "${CMAKE_SOURCE_DIR}/scripts/training_data_summary.py"
@@ -251,6 +254,16 @@ if(BUILD_TESTING)
         tests/NativeModelBundleTests.cpp
         src/NativeModelBundle.cpp
     )
+
+    add_executable(NativeFeatureEngineTests
+        tests/NativeFeatureEngineTests.cpp
+        src/NativeFeatureEngine.cpp
+        src/NativeModelBundle.cpp
+        src/InferenceProtocol.cpp
+    )
+    target_compile_definitions(NativeFeatureEngineTests PRIVATE UNICODE _UNICODE NOMINMAX)
+    target_link_libraries(NativeFeatureEngineTests PRIVATE Bcrypt Wintrust)
+    add_test(NAME NativeFeatureEngineTests COMMAND NativeFeatureEngineTests)
     target_compile_definitions(NativeModelBundleTests PRIVATE UNICODE _UNICODE NOMINMAX)
     target_link_libraries(NativeModelBundleTests PRIVATE Bcrypt Wintrust Crypt32)
     add_test(NAME NativeModelBundleTests COMMAND NativeModelBundleTests)

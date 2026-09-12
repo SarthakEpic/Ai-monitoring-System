@@ -15,6 +15,7 @@ struct ModelPrediction {
     std::string modelGeneratedAt = "unknown";
     std::string recommendedAction = "monitor_only";
     bool safeToHeal = false;
+    bool conformalAbstain = false;
     int featureCount = 0;
 };
 
@@ -30,7 +31,14 @@ struct RuntimeFeaturePacket {
     std::deque<double> processHistory;
     std::deque<double> topProcessCpuHistory;
     std::deque<double> topProcessMemoryHistory;
+    std::deque<double> inputLatencyHistory;
+    std::deque<double> ioHistory;
+    std::deque<double> slowCpuHistory;
+    std::deque<double> slowMemoryHistory;
+    double localHour = -1.0;
+    std::string topProcessCategory;
 };
 
 ModelPrediction ParseModelPredictionText(const std::string& text);
+std::string RuntimeFeaturePacketToJson(const RuntimeFeaturePacket& packet);
 bool WriteRuntimeFeaturePacket(const std::filesystem::path& outputPath, const RuntimeFeaturePacket& packet);

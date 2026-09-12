@@ -27,6 +27,7 @@ RollingFeatureSnapshot RollingFeatureCache::Push(const RollingFeatureFrame& fram
     Push(topProcessCpu_, frame.topProcessCpu);
     Push(topProcessMemory_, frame.topProcessMemory);
     Push(responsivenessProxy_, frame.responsivenessProxy);
+    Push(ioKbps_, frame.ioKbps);
     return Snapshot();
 }
 
@@ -40,9 +41,10 @@ RollingFeatureSnapshot RollingFeatureCache::Snapshot() const {
     snapshot.topProcessCpu = topProcessCpu_.values;
     snapshot.topProcessMemory = topProcessMemory_.values;
     snapshot.responsivenessProxy = responsivenessProxy_.values;
+    snapshot.ioKbps = ioKbps_.values;
     snapshot.means = {
         Mean(cpu_), Mean(memory_), Mean(diskFree_), Mean(network_), Mean(processCount_),
-        Mean(topProcessCpu_), Mean(topProcessMemory_), Mean(responsivenessProxy_),
+        Mean(topProcessCpu_), Mean(topProcessMemory_), Mean(responsivenessProxy_), Mean(ioKbps_),
     };
     return snapshot;
 }

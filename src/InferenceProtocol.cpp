@@ -91,6 +91,7 @@ ModelPrediction ParseModelPredictionText(const std::string& text) {
             prediction.featureCount = static_cast<int>(ExtractJsonDouble(text, "feature_count", 0.0));
             prediction.recommendedAction = ExtractJsonString(text, "recommended_action", "monitor_only");
             prediction.safeToHeal = ExtractJsonBool(text, "safe_to_heal", false);
+            prediction.conformalAbstain = ExtractJsonBool(text, "conformal_abstain", false);
         } else {
             prediction.risk = std::stod(text);
             prediction.confidence = 55.0;
@@ -106,9 +107,7 @@ ModelPrediction ParseModelPredictionText(const std::string& text) {
     }
 }
 
-bool WriteRuntimeFeaturePacket(const std::filesystem::path& outputPath, const RuntimeFeaturePacket& packet) {
-    // The legacy research bridge must not block monitoring when a consumer holds
-    // the packet. The native IPC replacement planned for Phase 3 removes this file.
+std::string RuntimeFeaturePacketToJson(const RuntimeFeaturePacket& packet) {
     std::ostringstream output;
     output << "{\n";
     output << "  \"window\": " << packet.window << ",\n";
@@ -121,9 +120,21 @@ bool WriteRuntimeFeaturePacket(const std::filesystem::path& outputPath, const Ru
     output << "  \"net_history\": " << ToJsonArray(packet.networkHistory) << ",\n";
     output << "  \"process_history\": " << ToJsonArray(packet.processHistory) << ",\n";
     output << "  \"top_process_cpu_history\": " << ToJsonArray(packet.topProcessCpuHistory) << ",\n";
-    output << "  \"top_process_mem_history\": " << ToJsonArray(packet.topProcessMemoryHistory) << "\n";
+    output << "  \"top_process_mem_history\": " << ToJsonArray(packet.topProcessMemoryHistory) << ",\n";
+    output << "  \"input_latency_history\": " << ToJsonArray(packet.inputLatencyHistory) << ",\n";
+    output << "  \"io_history\": " << ToJsonArray(packet.ioHistory) << ",\n";
+    output << "  \"slow_cpu_history\": " << ToJsonArray(packet.slowCpuHistory) << ",\n";
+    output << "  \"slow_mem_history\": " << ToJsonArray(packet.slowMemoryHistory) << ",\n";
+    output << "  \"local_hour\": " << std::fixed << std::setprecision(4) << packet.localHour << ",\n";
+    output << "  \"top_process_category\": " << std::quoted(packet.topProcessCategory) << "\n";
     output << "}\n";
-    const std::string payload = output.str();
+    return output.str();
+}
+
+bool WriteRuntimeFeaturePacket(const std::filesystem::path& outputPath, const RuntimeFeaturePacket& packet) {
+    // The legacy research bridge must not block monitoring when a consumer holds
+    // the packet. The native IPC replacement planned for Phase 3 removes this file.
+    const std::string payload = RuntimeFeaturePacketToJson(packet);
     if (payload.empty() || payload.size() > MAXDWORD) return false;
 
     const HANDLE file = CreateFileW(

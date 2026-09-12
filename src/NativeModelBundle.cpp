@@ -48,5 +48,5 @@ NativeModelBundleResult NativeModelBundleValidator::Validate(const std::filesyst
     if (fields.at("feature_schema_hash") != policy.expectedFeatureSchemaHash) { result.reason="feature_schema_mismatch"; return result; }
     try { if (std::stoi(fields.at("feature_count")) != policy.expectedFeatureCount) { result.reason="feature_dimension_mismatch"; return result; } } catch (...) { result.reason="invalid_feature_dimension"; return result; }
     if (policy.requireAuthenticodeSignature && !VerifyAuthenticode(modelPath)) { result.reason="authenticode_signature_rejected"; return result; }
-    result.accepted=true; result.modelId=fields.at("model_id"); result.reason="native_bundle_verified"; return result;
+    result.accepted=true; result.modelId=fields.at("model_id"); result.modelFile=fields.at("model_file"); result.reason="native_bundle_verified"; return result;
 }
