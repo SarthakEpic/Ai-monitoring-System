@@ -1938,6 +1938,7 @@ int main() {
     const RuntimeMode configuredRuntimeMode = ParseRuntimeMode(g_config.GetString("RUNTIME_MODE", "MONITOR_ONLY"));
     g_runtimeStateStore.SetMode(configuredRuntimeMode);
     g_agentStartMinimized = CommandLineHasFlag(L"--agent");
+    g_smokeTest = CommandLineHasFlag(L"--smoke-test");
     g_taskbarCreatedMessage = RegisterWindowMessageW(L"TaskbarCreated");
     g_storage.Open((exeDir / L"monitor.db").string());
     g_pipeline.Start(
