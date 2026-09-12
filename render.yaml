@@ -1,0 +1,17 @@
+# Render blueprint: push this repository to GitHub, then "New +" -> "Blueprint"
+# in the Render dashboard and point it at the repo. The free plan sleeps after
+# 15 minutes of inactivity; the first request after that wakes it (~1 minute).
+services:
+  - type: web
+    name: predictiveautoheal-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
+      # Optional: set this in the Render dashboard (not here) to require an
+      # "X-API-Token" header on /v1/predict:
+      # - key: API_TOKEN
+      #   sync: false

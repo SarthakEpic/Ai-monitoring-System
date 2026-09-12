@@ -64,7 +64,20 @@ The output is `build\package-final\PredictiveAutoHeal.zip`. Extract it, install 
 .\run_development_package.ps1
 ```
 
-The package manifest is labelled `development_unsigned_not_deployable`. It is suitable for your own development machines, not public distribution.
+The package manifest is labelled `development_unsigned_not_deployable`. It is suitable for your own development machines, not public distribution. On a `v*` tag, [.github/workflows/release.yml](.github/workflows/release.yml) builds, tests, and attaches the package to a draft GitHub Release automatically.
+
+## Deploy the inference API online (free)
+
+The prediction pipeline runs as a small HTTP service (`server/api.py`, FastAPI) that can be hosted for free while the desktop app stays a local download:
+
+```powershell
+python -m pip install -r requirements.txt
+uvicorn server.api:app --host 127.0.0.1 --port 8000   # demo UI at http://127.0.0.1:8000
+```
+
+`POST /v1/predict` accepts the same runtime packet the C++ app sends over the socket bridge and returns the v3 payload (calibrated event probability, conformal abstention, readiness). A research demo artifact ships in `models/demo/`.
+
+Free hosting: the repo includes a `Dockerfile` and a Render blueprint (`render.yaml`) — push to GitHub, and Render or a Hugging Face Space serves it with HTTPS in a few minutes. Step-by-step instructions, security notes, and how to serve your own retrained artifact are in [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## How it is organised
 
@@ -93,6 +106,8 @@ The code is C++20 and Win32 with bundled SQLite. Python is used for training and
 
 ```text
 src/               C++ sources and headers (application, service, browser host)
+server/            FastAPI inference service for cloud deployment (docs/DEPLOYMENT.md)
+models/demo/       Committed research demo artifact served by the hosted API
 tests/             Native C++ test executables and Python unit tests
 scripts/           Python training, inference, and telemetry summary scripts
 third_party/sqlite Bundled SQLite amalgamation, compiled once for all targets
