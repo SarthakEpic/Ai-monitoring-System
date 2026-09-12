@@ -1,0 +1,58 @@
+name: Release
+
+# Builds, tests, and packages the Windows desktop app on a version tag, then
+# attaches the (unsigned, development-status) zip to a draft GitHub Release.
+# This is the distribution path for the desktop app; the hosted inference API
+# deploys separately (see docs/DEPLOYMENT.md).
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-release:
+    name: Build, test, and package Windows release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Configure
+        run: cmake -S . -B build
+      - name: Build (Release)
+        run: cmake --build build --config Release -- /m:2
+      - name: Run native tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Run Python tests
+        run: python -m unittest discover -s tests -t .
+      - name: Startup smoke test
+        run: |
+          $proc = Start-Process -FilePath "build\Release\PredictiveAutoHeal.exe" -ArgumentList "--smoke-test" -PassThru -Wait
+          if ($proc.ExitCode -ne 0) { throw "smoke test failed with exit code $($proc.ExitCode)" }
+      - name: Package development release
+        run: .\package_release.ps1 -Configuration Release -OutputDir "$env:RUNNER_TEMP\package" -BuildParallelism 1 -DevelopmentDryRun
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PredictiveAutoHeal-windows
+          path: ${{ runner.temp }}\package\PredictiveAutoHeal.zip
+          if-no-files-found: error
+      - name: Attach to draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          body: |
+            > **Unsigned development package** (`development_unsigned_not_deployable`).
+            > The application starts in `MONITOR_ONLY` and cannot autonomously change
+            > your system. Windows SmartScreen will warn about the unsigned binary;
+            > verify the SHA256 against the release manifest before running it.
+          files: ${{ runner.temp }}\package\PredictiveAutoHeal.zip
