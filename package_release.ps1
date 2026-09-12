@@ -47,7 +47,7 @@ $runtimeFiles = @(
     "build\$Configuration\PredictiveAutoHealBrowserHost.exe",
     "build\$Configuration\Aegis99ActuatorService.exe",
     "config.txt", "install_actuator_service.ps1", "install_startup.ps1", "install_browser_integration.ps1", "tools\run_development_package.ps1",
-    "scripts\predict_model.py", "scripts\inference_service.py", "scripts\model_features.py", "scripts\labeling.py", "scripts\set_training_label.py",
+    "scripts\predict_model.py", "scripts\inference_service.py", "scripts\model_features.py", "scripts\feature_engineering_v3.py", "scripts\labeling.py", "scripts\set_training_label.py",
     "scripts\training_data_summary.py", "scripts\process_genome_summary.py", "scripts\user_intent_summary.py", "scripts\decision_audit_summary.py",
     "scripts\heal_plan_summary.py", "scripts\heal_verification_summary.py", "scripts\safety_policy_summary.py", "scripts\runtime_health_summary.py",
     "scripts\adaptive_baseline_summary.py", "scripts\autopilot_summary.py", "scripts\benchmark_lab.py", "training_label.txt", "requirements.txt",
