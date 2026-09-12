@@ -11,8 +11,10 @@ import numpy as np
 
 from labeling import LABELS, label_to_risk
 from feature_engineering_v3 import (
-    FEATURE_NAMES_V3,
-    build_features_v3,
+    SERIES_NAMES_V3,
+    SLOW_SERIES_NAMES_V3,
+    features_from_histories,
+    feature_names_v3,
     window_from_runtime_payload,
 )
 
@@ -273,7 +275,228 @@ def diagnose_root_cause(window: np.ndarray, thresholds: Dict[str, int], predicte
     }
 
 
+def _transform_calibrated(parameters: Dict[str, float], method: str, probability: float) -> float:
+    """Same math as python/probability_calibration, without importing it.
+
+    The v3 artifact stores plain calibration parameters so serving stays
+    self-contained; a unit test pins parity with the training-side module.
+    """
+    probability = min(1.0 - 1e-6, max(1e-6, float(probability)))
+    if method == "identity":
+        return probability
+    logit = math.log(probability / (1.0 - probability))
+    if method == "temperature":
+        return min(1.0 - 1e-6, max(1e-6, 1.0 / (1.0 + math.exp(-logit / parameters["temperature"]))))
+    if method == "sigmoid":
+        return min(1.0 - 1e-6, max(1e-6, 1.0 / (1.0 + math.exp(-(parameters["a"] * logit + parameters["b"])))))
+    raise ValueError(f"unsupported calibration method: {method}")
+
+
+def _conformal_abstain(event_probability: float, threshold: float) -> bool:
+    """Split-conformal abstention: neither or both labels fit the set."""
+    include_zero = 1.0 - event_probability <= threshold
+    include_one = event_probability <= threshold
+    return include_zero == include_one
+
+
+def _map_event_class(
+    event_probability: float,
+    decision_threshold: float,
+    critical_threshold: float,
+    window: np.ndarray,
+    thresholds: Dict[str, int],
+) -> Tuple[str, Dict[str, float]]:
+    """Map a binary event probability onto the legacy four-class display."""
+    if event_probability >= critical_threshold:
+        predicted_class = "CRITICAL"
+    elif event_probability >= decision_threshold:
+        predicted_class = "WARNING"
+    else:
+        cpu_slope = float(np.polyfit(np.arange(len(window)), window[:, 0], 1)[0]) if len(window) > 1 else 0.0
+        mem_slope = float(np.polyfit(np.arange(len(window)), window[:, 1], 1)[0]) if len(window) > 1 else 0.0
+        pressure_now = (
+            window[-1, 0] >= thresholds.get("cpu", 80) * 0.80
+            or window[-1, 1] >= thresholds.get("mem", 85) * 0.80
+        )
+        improving = cpu_slope < 0.0 and mem_slope <= 0.0
+        predicted_class = "RECOVERY" if pressure_now and improving else "NORMAL"
+
+    warning_mass = event_probability if predicted_class == "WARNING" else 0.0
+    critical_mass = event_probability if predicted_class == "CRITICAL" else 0.0
+    class_probabilities = {
+        "NORMAL": max(0.0, 1.0 - warning_mass - critical_mass),
+        "WARNING": warning_mass,
+        "CRITICAL": critical_mass,
+        "RECOVERY": 0.0,
+    }
+    return predicted_class, class_probabilities
+
+
+def _v3_rejection_payload(artifact: Dict[str, object], metadata: Dict[str, object], reason: str) -> Dict[str, object]:
+    """Fail-closed payload when the runtime packet cannot serve the artifact.
+
+    Mirrors a conformal abstention: the dashboard sees NORMAL with an
+    abstention reason instead of a probability the artifact cannot back.
+    """
+    return {
+        "risk": 0.0,
+        "probability": 0.0,
+        "event_probability": 0.0,
+        "confidence": 0.0,
+        "class": "NORMAL",
+        "reason": f"artifact_rejected: {reason}",
+        "root_cause": {"primary": "unknown", "severity": "normal", "score": 0.0, "reason": reason, "reasons": [reason]},
+        "recommended_action": "monitor_only",
+        "safe_to_heal": False,
+        "conformal_abstain": True,
+        "calibrated": False,
+        "class_probabilities": {"NORMAL": 100.0, "WARNING": 0.0, "CRITICAL": 0.0, "RECOVERY": 0.0},
+        "decision_threshold": float(artifact.get("decision_threshold", 0.5)),
+        "critical_threshold": float(artifact.get("critical_threshold", 0.75)),
+        "watch_threshold": float(artifact.get("watch_threshold", 0.25)),
+        "watch": False,
+        "horizon_seconds": metadata.get("horizon_seconds", 600.0),
+        "feature_count": 0,
+        "drift_alert": bool(metadata.get("drift_alert", False)),
+        "model_readiness": metadata.get("readiness", {}).get("status", "unknown") if isinstance(metadata.get("readiness", {}), dict) else "unknown",
+        "model_generated_at": metadata.get("generated_at", "unknown"),
+        "model_artifact_version": artifact.get("artifact_version", "unknown"),
+        "target": "pressure_event_within_horizon",
+        "risk_scale": "calibrated_event_probability_percent",
+        "rejection_reason": reason,
+        "contract": "ai_reliability_v3",
+    }
+
+
+def _expected_feature_config(feature_count: object) -> Tuple[int | None, int, bool, bool]:
+    """Map an artifact's feature count to (fast, slow, hour, category).
+
+    Returns (None, 0, False, False) when no known configuration matches;
+    callers then fall back to the packet's own shape.
+    """
+    try:
+        count = int(feature_count)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None, 0, False, False
+    for category in (False, True):
+        for hour in (False, True):
+            for slow in (0, len(SLOW_SERIES_NAMES_V3)):
+                for fast in range(1, len(SERIES_NAMES_V3) + 1):
+                    if len(feature_names_v3(fast, slow, hour, category)) == count:
+                        return fast, slow, hour, category
+    return None, 0, False, False
+
+
+def build_v3_prediction_from_payload(artifact: Dict[str, object], payload: Dict[str, object]) -> Dict[str, object]:
+    """Compute the v3 prediction payload directly from a runtime packet dict."""
+    metadata = artifact.get("metadata", {}) if isinstance(artifact.get("metadata", {}), dict) else {}
+    baseline = artifact.get("baseline", {}) if isinstance(artifact.get("baseline", {}), dict) else {}
+    calibration = artifact.get("calibration", {"method": "identity", "parameters": {}})
+    thresholds = {
+        "cpu": int(payload.get("cpu_threshold", 80)),
+        "mem": int(payload.get("mem_threshold", 85)),
+        "disk": int(payload.get("disk_threshold", 10)),
+    }
+    expected_series, expected_slow_series, with_hour, with_category = _expected_feature_config(
+        metadata.get("feature_count")
+    )
+    if metadata.get("fast_series_count") is not None:
+        expected_series = int(metadata["fast_series_count"])
+        expected_slow_series = int(metadata.get("slow_series_count", 0))
+        with_hour = bool(metadata.get("with_hour_features", False))
+        with_category = bool(metadata.get("with_category_features", False))
+    expected_window = int(metadata.get("window", 8)) if metadata else 8
+    try:
+        window, _ = window_from_runtime_payload(payload, expected_window)
+        features = features_from_histories(
+            payload,
+            thresholds,
+            baseline,
+            expected_window=expected_window,
+            expected_series=expected_series,
+            expected_slow_series=expected_slow_series,
+            with_hour=with_hour,
+            with_category=with_category,
+        ).reshape(1, -1)
+    except ValueError as error:
+        return _v3_rejection_payload(artifact, metadata, str(error))
+    expected_features = int(metadata.get("feature_count", features.shape[1])) if metadata else features.shape[1]
+    if expected_series is not None and features.shape[1] != expected_features:
+        return _v3_rejection_payload(
+            artifact, metadata,
+            f"artifact expects {expected_features} features, builder produced {features.shape[1]}",
+        )
+
+    model = artifact["model"]
+    if hasattr(model, "n_jobs"):
+        model.n_jobs = 1
+    raw_probability = float(model.predict_proba(features)[0][1])
+    calibrated = _transform_calibrated(
+        dict(calibration.get("parameters", {})),
+        str(calibration.get("method", "identity")),
+        raw_probability,
+    )
+    event_probability = min(1.0, max(0.0, calibrated))
+    abstain = _conformal_abstain(event_probability, float(artifact.get("conformal_threshold", 1.0)))
+
+    decision_threshold = float(artifact.get("decision_threshold", 0.5))
+    critical_threshold = max(decision_threshold, float(artifact.get("critical_threshold", decision_threshold)))
+    watch_threshold = min(decision_threshold, float(artifact.get("watch_threshold", decision_threshold * 0.5)))
+    watch = event_probability >= watch_threshold
+    predicted_class, class_probabilities = _map_event_class(
+        event_probability, decision_threshold, critical_threshold, window, thresholds
+    )
+    if abstain and predicted_class != "NORMAL":
+        predicted_class = "NORMAL"
+        class_probabilities = {"NORMAL": 1.0, "WARNING": 0.0, "CRITICAL": 0.0, "RECOVERY": 0.0}
+
+    top_prob = max(event_probability, 1.0 - event_probability)
+    margin = abs(2.0 * event_probability - 1.0)
+    confidence = ((top_prob * 0.72) + (margin * 0.28)) * (0.5 if abstain else 1.0) * 100.0
+    risk = event_probability * 100.0
+
+    diagnosis = diagnose_root_cause(window, thresholds, predicted_class)
+    if predicted_class == "CRITICAL":
+        recommended_action = "prepare_manual_review"
+    elif predicted_class == "WARNING":
+        recommended_action = "increase_observation"
+    else:
+        recommended_action = "monitor_only"
+
+    return {
+        "risk": round(risk, 4),
+        "probability": round(risk, 4),
+        "event_probability": round(event_probability, 6),
+        "confidence": round(float(confidence), 4),
+        "class": predicted_class,
+        "reason": ", ".join(diagnosis["reasons"]),
+        "root_cause": diagnosis,
+        "recommended_action": recommended_action,
+        "safe_to_heal": False,
+        "conformal_abstain": bool(abstain),
+        "watch": bool(watch),
+        "watch_threshold": watch_threshold,
+        "calibrated": True,
+        "class_probabilities": {k: round(v * 100.0, 4) for k, v in class_probabilities.items()},
+        "decision_threshold": decision_threshold,
+        "critical_threshold": critical_threshold,
+        "horizon_seconds": metadata.get("horizon_seconds", 600.0),
+        "feature_count": int(features.shape[1]),
+        "drift_alert": bool(metadata.get("drift_alert", False)),
+        "model_readiness": metadata.get("readiness_status", metadata.get("readiness", {}).get("status", "unknown")) if isinstance(metadata.get("readiness", {}), dict) else "unknown",
+        "model_generated_at": metadata.get("generated_at", "unknown"),
+        "model_artifact_version": artifact.get("artifact_version", "unknown"),
+        "target": "pressure_event_within_horizon",
+        "risk_scale": "calibrated_event_probability_percent",
+        "contract": "ai_reliability_v3",
+    }
+
+
 def build_prediction_payload_from_model(input_path: str, model: object, metadata: Dict[str, object] | None = None) -> Dict[str, object]:
+    if isinstance(model, dict) and model.get("artifact_version") == "ai_model_v3":
+        with open(input_path, "r", encoding="utf-8") as f:
+            payload = json.load(f)
+        return build_v3_prediction_from_payload(model, payload)
     window, thresholds = load_runtime_window(input_path)
     metadata = metadata or {}
     baseline = metadata.get("baseline", DEFAULT_BASELINE) if isinstance(metadata, dict) else DEFAULT_BASELINE

@@ -54,6 +54,7 @@ class EventDefinition:
     disk_floor: float = 5.0
     qoe_input_latency_ms: float = 25.0
     qoe_page_reads: float = 2000.0
+    qoe_dropped_frames: float = 0.5
     sustain_count: int = 2
     sustain_window: int = 3
 
@@ -82,7 +83,7 @@ def _sustained(breaches: Sequence[bool], count: int, window: int) -> bool:
     if not breaches:
         return False
     window = max(window, count)
-    running = sum(1 for value in breaches[:window])
+    running = sum(1 for value in breaches[:window] if value)
     if running >= count:
         return True
     for index in range(window, len(breaches)):
@@ -103,6 +104,14 @@ def _first_sustained_index(values: Sequence[float], enter: float, definition: Ev
     return None
 
 
+def _first_true_index(breaches: Sequence[bool]) -> Optional[int]:
+    """Index of the first True, tolerant of numpy scalar elements."""
+    for index, breached in enumerate(breaches):
+        if bool(breached):
+            return index
+    return None
+
+
 def evaluate_horizon(
     times: Sequence[float],
     cpu: Sequence[float],
@@ -110,6 +119,7 @@ def evaluate_horizon(
     disk: Sequence[float],
     qoe_input_latency_ms: Optional[Sequence[float]] = None,
     qoe_page_reads: Optional[Sequence[float]] = None,
+    qoe_dropped_frames: Optional[Sequence[float]] = None,
     definition: Optional[EventDefinition] = None,
 ) -> EventResult:
     """Label one future horizon from independent outcome evidence.
@@ -125,6 +135,8 @@ def evaluate_horizon(
         raise ValueError("qoe_input_latency_ms must align with the horizon")
     if qoe_page_reads is not None and len(qoe_page_reads) != len(times):
         raise ValueError("qoe_page_reads must align with the horizon")
+    if qoe_dropped_frames is not None and len(qoe_dropped_frames) != len(times):
+        raise ValueError("qoe_dropped_frames must align with the horizon")
 
     events: List[str] = []
     onsets: List[float] = []
@@ -139,24 +151,32 @@ def evaluate_horizon(
         events.append(EVENT_MEM_SATURATED)
         onsets.append(float(times[mem_onset] - times[0]))
 
-    exhaustion = [value >= definition.mem_exhaustion for value in mem]
-    if any(exhaustion):
+    exhaustion = [bool(value >= definition.mem_exhaustion) for value in mem]
+    first_exhaustion = _first_true_index(exhaustion)
+    if first_exhaustion is not None:
         events.append(EVENT_MEM_EXHAUSTION)
-        onsets.append(float(times[exhaustion.index(True)] - times[0]))
+        onsets.append(float(times[first_exhaustion] - times[0]))
 
-    disk_breach = [value <= definition.disk_floor for value in disk]
-    if any(disk_breach):
+    disk_breach = [bool(value <= definition.disk_floor) for value in disk]
+    first_disk = _first_true_index(disk_breach)
+    if first_disk is not None:
         events.append(EVENT_DISK_EXHAUSTION)
-        onsets.append(float(times[disk_breach.index(True)] - times[0]))
+        onsets.append(float(times[first_disk] - times[0]))
 
     if qoe_input_latency_ms is not None and qoe_page_reads is not None:
         qoe_breach = [
-            latency >= definition.qoe_input_latency_ms or reads >= definition.qoe_page_reads
+            bool(latency >= definition.qoe_input_latency_ms or reads >= definition.qoe_page_reads)
             for latency, reads in zip(qoe_input_latency_ms, qoe_page_reads)
         ]
+        if qoe_dropped_frames is not None:
+            qoe_breach = [
+                breach or bool(frames >= definition.qoe_dropped_frames)
+                for breach, frames in zip(qoe_breach, qoe_dropped_frames)
+            ]
         if _sustained(qoe_breach, definition.sustain_count, definition.sustain_window):
             events.append(EVENT_QOE_DEGRADED)
-            onsets.append(float(times[qoe_breach.index(True)] - times[0]))
+            first_qoe = _first_true_index(qoe_breach)
+            onsets.append(float(times[first_qoe if first_qoe is not None else 0] - times[0]))
 
     if not events:
         return EventResult(label=0, event_types=(), onset_seconds=None, horizon_samples=len(times))
