@@ -115,23 +115,43 @@ See [the local release status](docs/LOCAL_RELEASE_STATUS.md) for the exact worki
 
 ## Training a local research model
 
-Run the application long enough to collect telemetry, use controlled labels when appropriate, then train a local model:
+Run the application long enough to collect telemetry, then train the v3
+outcome-event model:
+
+```powershell
+python scripts\train_model_v3.py `
+  --db monitor.db `
+  --model build\ai_model_v3.joblib `
+  --meta build\ai_model_v3_meta.json `
+  --report-json build\model_v3_report.json
+```
+
+The v3 pipeline predicts "sustained pressure event within the next N seconds"
+from independent outcome evidence (hysteresis saturation, exhaustion, disk
+floor — with a QoE hook for measured input latency and paging), builds
+leakage-safe chronological splits with purge, calibrates probabilities,
+fits a split-conformal abstention threshold, and only reports
+`local_candidate` readiness when the model beats transparent baselines
+(including the shipped heuristic rule) under explicit gates. The dashboard
+serves the artifact as-is: v3 payloads carry `contract=ai_reliability_v3`,
+a calibrated event probability, and a `conformal_abstain` flag, and the
+model can still never authorize an action.
+
+For a controlled-lab evaluation without touching the real system,
+`scripts\generate_lab_data.py` synthesizes telemetry with known ground-truth
+events. The legacy `scripts\train_model.py` remains for compatibility and is
+permanently flagged research-only. See
+[the AI roadmap](docs/design/AI_ROADMAP.md) for the audit behind this design
+and the full quality roadmap.
+
+Manual scenario labels can still be recorded while collecting telemetry:
 
 ```powershell
 python scripts\set_training_label.py normal
 python scripts\set_training_label.py warning
 python scripts\set_training_label.py critical
 python scripts\set_training_label.py recovery
-
-python scripts\train_model.py `
-  --db build\Debug\monitor.db `
-  --model build\ai_model.joblib `
-  --meta build\ai_model_meta.json `
-  --report-json build\model_report.json `
-  --report-txt build\model_report.txt
 ```
-
-The launcher stages these files beside the executable on the next run. Training output can be useful for local experimentation, but it does not certify reliability or permit automatic actions.
 
 ## Verification
 
