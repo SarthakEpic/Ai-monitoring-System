@@ -123,28 +123,21 @@ void WindowsMetricsCollector::ReadNetworkRates(double& downKBps, double& upKBps)
     downKBps = 0.0;
     upKBps = 0.0;
 
-    ULONG tableSize = 0;
-    if (GetIfTable(nullptr, &tableSize, FALSE) != ERROR_INSUFFICIENT_BUFFER || tableSize == 0) {
-        return;
-    }
-
-    vector<unsigned char> buffer(tableSize);
-    auto* table = reinterpret_cast<MIB_IFTABLE*>(buffer.data());
-    if (GetIfTable(table, &tableSize, FALSE) != NO_ERROR) {
-        return;
-    }
+    PMIB_IF_TABLE2 table = nullptr;
+    if (GetIfTable2(&table) != NO_ERROR || !table) return;
 
     unsigned long long bytesIn = 0;
     unsigned long long bytesOut = 0;
 
-    for (DWORD i = 0; i < table->dwNumEntries; ++i) {
-        const MIB_IFROW& row = table->table[i];
-        if (row.dwOperStatus != IF_OPER_STATUS_OPERATIONAL) continue;
-        if (row.dwType == IF_TYPE_SOFTWARE_LOOPBACK) continue;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        const MIB_IF_ROW2& row = table->Table[i];
+        if (row.OperStatus != IfOperStatusUp) continue;
+        if (row.Type == IF_TYPE_SOFTWARE_LOOPBACK) continue;
 
-        bytesIn += row.dwInOctets;
-        bytesOut += row.dwOutOctets;
+        bytesIn += row.InOctets;
+        bytesOut += row.OutOctets;
     }
+    FreeMibTable(table);
 
     long long nowMs = NowMs();
     if (hasPreviousNetworkTotals_) {
