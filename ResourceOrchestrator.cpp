@@ -249,7 +249,13 @@ bool WindowsProcessActionExecutor::Apply(
     if (ok && context.action == ResourceActionType::LowerPriority) {
         const DWORD currentPriority = GetPriorityClass(process);
         const DWORD targetPriority = currentPriority == IDLE_PRIORITY_CLASS ? IDLE_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS;
-        if (currentPriority == 0 || !SetPriorityClass(process, targetPriority)) {
+        if (currentPriority == 0) {
+            error = WindowsError("SetPriorityClass");
+            ok = false;
+        } else if (currentPriority == targetPriority) {
+            error = "process priority already matches the requested action";
+            ok = false;
+        } else if (!SetPriorityClass(process, targetPriority)) {
             error = WindowsError("SetPriorityClass");
             ok = false;
         }
