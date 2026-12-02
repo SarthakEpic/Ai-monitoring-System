@@ -31,12 +31,25 @@ bool MetricsStorage::Open(const string& path) {
     Close();
 
     lock_guard<mutex> lock(dbMutex_);
-    if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK) {
+    if (sqlite3_open_v2(path.c_str(), &db_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+        if (db_) sqlite3_close(db_);
         db_ = nullptr;
         return false;
     }
 
-    return EnsureSchema();
+    if (sqlite3_busy_timeout(db_, 5000) != SQLITE_OK ||
+        sqlite3_exec(db_, "PRAGMA journal_mode=WAL;", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+        return false;
+    }
+
+    if (!EnsureSchema()) {
+        sqlite3_close(db_);
+        db_ = nullptr;
+        return false;
+    }
+    return true;
 }
 
 void MetricsStorage::Close() {
