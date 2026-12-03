@@ -1988,6 +1988,10 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         const int y = GET_Y_LPARAM(lParam);
         RECT client;
         GetClientRect(hwnd, &client);
+        if (HitTestDashboardManualCanary(client, x, y, g_dashboardView)) {
+            RequestDashboardManualCanary(hwnd);
+            return 0;
+        }
         const DashboardView nextView = HitTestDashboardNavigation(client, x, y, g_dashboardView);
         if (nextView != g_dashboardView) {
             g_dashboardView = nextView;
